@@ -40,7 +40,9 @@ INPUT=$(cat)
 
 # 2. Only applies to TaskCreate. Same one-jq-pass field extraction as
 #    pre-taskcreate-model-tier (see that hook for the \x01/CRLF rationale).
-FIELDS=$(echo "$INPUT" | jq -r '[(.tool_name // ""), (.cwd // ""), (.tool_input.subject // "?")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+# printf, not echo: where echo expands backslash escapes (POSIX-mode bash on
+# macOS, xpg_echo) a JSON "\n" turns into a raw newline and jq fails (#48).
+FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.cwd // ""), (.tool_input.subject // "?")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 { IFS= read -r TOOL_NAME; IFS= read -r CWD; IFS= read -r SUBJECT; } <<< "$FIELDS" || true
 
 [[ "$TOOL_NAME" != "TaskCreate" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; echo "$ALLOW"; exit 0; }
@@ -79,7 +81,7 @@ fi
 #    json:metadata fence or the plugin's task-template headers (same signals
 #    as pre-taskcreate-model-tier). Ad-hoc tasks mentioning commits are
 #    legitimate work and never blocked.
-DESCRIPTION=$(echo "$INPUT" | jq -r '.tool_input.description // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+DESCRIPTION=$(printf '%s\n' "$INPUT" | jq -r '.tool_input.description // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 
 if ! printf '%s' "$DESCRIPTION" | grep -q '```json:metadata' \
    && ! printf '%s' "$DESCRIPTION" | grep -qE '\*\*(Goal|Acceptance Criteria|Verify):\*\*'; then
