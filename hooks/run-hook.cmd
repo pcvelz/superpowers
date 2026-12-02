@@ -68,6 +68,19 @@ shift
 # works, just without SessionStart context injection.
 if [ -n "${BASH:-}" ]; then
   shell="$BASH"
+  # Started as sh (macOS /bin/sh is bash 3.2), bash runs in POSIX mode, and
+  # there echo expands the backslash escapes in a JSON payload, so jq fails
+  # and the PreToolUse gates allow the call (#48). Use bash proper instead:
+  # the bash beside this sh first (no PATH lookup), then bash on PATH.
+  case "$BASH" in
+    */sh)
+      if [ -x "${BASH%sh}bash" ]; then
+        shell="${BASH%sh}bash"
+      elif command -v bash >/dev/null 2>&1; then
+        shell="bash"
+      fi
+      ;;
+  esac
 elif command -v bash >/dev/null 2>&1; then
   shell="bash"
 elif command -v zsh >/dev/null 2>&1; then

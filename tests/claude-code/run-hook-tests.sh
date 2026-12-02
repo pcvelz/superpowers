@@ -37,6 +37,7 @@ SUITES=(
     test-handoff-guard.sh
     test-hooks-json-shell.sh
     test-model-routing-hook.sh
+    test-run-hook-posix-sh.sh
     test-taskcreate-tier-hook.sh
     test-taskcreate-commit-strategy-hook.sh
     test-user-gate-hooks.sh

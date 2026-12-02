@@ -45,7 +45,9 @@ INPUT=$(cat)
 #    Trailing `tr -d '\r'` strips the CRLF that native Windows jq/python3
 #    emit (no-op elsewhere); `exit "${PIPESTATUS[N]}"` re-exports the
 #    producer's exit status so the fail-open fallbacks keep firing.
-FIELDS=$(echo "$INPUT" | jq -r '[(.tool_name // ""), (.cwd // ""), (.tool_input.subject // "?"), (.transcript_path // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+# printf, not echo: where echo expands backslash escapes (POSIX-mode bash on
+# macOS, xpg_echo) a JSON "\n" turns into a raw newline and jq fails (#48).
+FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.cwd // ""), (.tool_input.subject // "?"), (.transcript_path // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 { IFS= read -r TOOL_NAME; IFS= read -r CWD; IFS= read -r SUBJECT; IFS= read -r TRANSCRIPT_PATH; } <<< "$FIELDS" || true
 
 [[ "$TOOL_NAME" != "TaskCreate" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; echo "$ALLOW"; exit 0; }
@@ -72,12 +74,12 @@ fi
 #    they are not plan-shaped. A plan-shaped task without a fence is the
 #    known bypass: a plan whose tasks are all fence-less "Phase N.M:" subjects
 #    sails past the gate and leaves the whole routing chain inert.
-DESCRIPTION=$(echo "$INPUT" | jq -r '.tool_input.description // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+DESCRIPTION=$(printf '%s\n' "$INPUT" | jq -r '.tool_input.description // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 
 # Native tool_input.metadata stands in for the fence when there is none.
-NATIVE_METADATA=$(echo "$INPUT" | jq -c '.tool_input.metadata // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+NATIVE_METADATA=$(printf '%s\n' "$INPUT" | jq -c '.tool_input.metadata // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 HAS_NATIVE_METADATA=""
-if [[ -n "$NATIVE_METADATA" && "$NATIVE_METADATA" != "null" ]] && echo "$NATIVE_METADATA" | jq -e 'type == "object"' >/dev/null 2>&1; then
+if [[ -n "$NATIVE_METADATA" && "$NATIVE_METADATA" != "null" ]] && printf '%s\n' "$NATIVE_METADATA" | jq -e 'type == "object"' >/dev/null 2>&1; then
     HAS_NATIVE_METADATA=1
 fi
 
@@ -233,7 +235,7 @@ fi
 # plus two extraction spawns). Unparseable fence JSON, or a fence whose top
 # level is not an object (indexing errors), fails the call → explicit
 # fail-open, same observable behavior as before.
-PINTIER=$(echo "$FENCE_JSON" | jq -r '[(.model // ""), (.modelTier // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}") || {
+PINTIER=$(printf '%s\n' "$FENCE_JSON" | jq -r '[(.model // ""), (.modelTier // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}") || {
     trace "?" "skip" "fence-unparseable subject=$SUBJECT"
     echo "$ALLOW"; exit 0
 }
