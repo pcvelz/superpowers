@@ -8,16 +8,16 @@
 # Fires on PreToolUse with matcher=TaskUpdate. When status=in_progress:
 #   1. Walk the transcript, build {id → {status, blockedBy}}.
 #   2. If the target taskId has any blockedBy entry whose current status
-#      is not "completed", refuse with exit=2 and stderr listing blockers.
-#   3. All other TaskUpdate shapes (status=pending|cancelled|deleted|
+#      is not "completed" or "deleted", refuse with exit=2 and stderr listing blockers.
+#   3. All other TaskUpdate shapes (status=pending|deleted|
 #      completed, description/priority updates) pass through.
 #
 # ## Why PreToolUse (not Post)
 #
 # Starting work on a task without its prerequisites is the actual damage.
 # PreToolUse refuses the transition; the coordinator has to close the
-# blockers first or explain why they're irrelevant by closing them as
-# cancelled/deleted.
+# blockers first or explain why they're irrelevant and delete them
+# (status=deleted).
 #
 # ## Escape hatch
 #
@@ -89,6 +89,34 @@ except Exception:
     print(json.dumps({"target": target, "missing": []}))
     sys.exit(0)
 
+# Native ids come from the "Task #N created successfully" result: a TaskCreate
+# that a hook blocked has none and created no task. With no such result at all
+# (synthetic fixtures), ids are 1..N in creation order.
+create_uses, real_id = set(), {}
+failed = set()  # tool_use ids with an error result: those calls did not happen
+for line in lines:
+    if ("TaskCreate" not in line and "created successfully" not in line
+            and "is_error" not in line):
+        continue
+    try:
+        for c in json.loads(line)["message"]["content"]:
+            if not isinstance(c, dict):
+                continue
+            if c.get("type") == "tool_result" and c.get("is_error"):
+                failed.add(c.get("tool_use_id"))
+            if c.get("type") == "tool_use" and c.get("name") == "TaskCreate":
+                create_uses.add(c.get("id"))
+            elif (c.get("type") == "tool_result" and not c.get("is_error")
+                  and c.get("tool_use_id") in create_uses):
+                body = c.get("content")
+                if isinstance(body, list):
+                    body = " ".join(b.get("text", "") for b in body if isinstance(b, dict))
+                m = re.search(r"Task #(\d+) created successfully", str(body))
+                if m:
+                    real_id[c.get("tool_use_id")] = m.group(1)
+    except Exception:
+        continue
+
 for line in lines:
     try:
         e = json.loads(line)
@@ -103,11 +131,13 @@ for line in lines:
         name = c.get("name", "")
         inp = c.get("input") or {}
         if name == "TaskCreate":
-            tid = str(next_id)
+            tid = real_id.get(c.get("id")) if real_id else str(next_id)
+            if tid is None:
+                continue
             t = get(tid)
             t["subject"] = inp.get("subject", "") or ""
             next_id += 1
-        elif name == "TaskUpdate":
+        elif name == "TaskUpdate" and c.get("id") not in failed:
             tid = str(inp.get("taskId", ""))
             if not tid:
                 continue
@@ -132,7 +162,7 @@ blockers = sorted(t.get("blockedBy") or [], key=lambda x: int(x) if x.isdigit() 
 missing = []
 for b in blockers:
     bt = tasks.get(b)
-    if not bt or bt.get("status") != "completed":
+    if not bt or bt.get("status") not in ("completed", "deleted"):
         missing.append({
             "id": b,
             "subject": (bt or {}).get("subject", "?"),
@@ -181,8 +211,9 @@ trace "$TASK_ID" "block" "missing=$MISSING_COUNT"
     echo "    task)? If yes, close the blocker properly with TaskUpdate"
     echo "    status=completed AND post the evidence for it — then retry."
     echo "  • Did a recent plan revision render the blocker obsolete? If yes,"
-    echo "    TaskUpdate the blocker to status=cancelled with a one-line reason"
-    echo "    in the description — then retry."
+    echo "    TaskUpdate the blocker to status=deleted and state the one-line"
+    echo "    reason in your reply - then retry. A user gate is never deleted to get"
+    echo "    past this hook: ask the user instead."
     echo
     echo "STEP 2 — If it IS a real blocker, choose one:"
     echo "  (a) Do the blocker's work first, close it with evidence, then"

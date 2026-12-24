@@ -564,7 +564,7 @@ See the header of `hooks/examples/pre-agent-task-dispatch-validate.sh` for the t
 
 ### Force Subagent Evidence on Return
 
-Optional `PostToolUse` hook on `Agent` that fires the moment a subagent's `tool_result` arrives, before the coordinator absorbs it and reports upward. If the in_progress task carries `requireEvidenceTokens` (multi-axis evidence requirement) or the `requireABCompare: true` shortcut, the hook checks that the subagent's report contains at least one token from each axis. Missing axes → block with stderr naming them, forcing immediate re-dispatch rather than "looks good" at close time.
+Optional `PostToolUse` hook on `Agent` that fires the moment a subagent's `tool_result` arrives, before the coordinator absorbs it and reports upward. If the in_progress task carries `requireEvidenceTokens` (multi-axis evidence requirement) or the `requireABCompare: true` shortcut, the hook checks that the subagent's report contains at least one token from each axis. Missing axes → block with stderr naming them, forcing immediate re-dispatch rather than "looks good" at close time. Only reports that a foreground subagent returns as text are checked. A background launch, and a report sent through `SubagentHandback` in auto mode, do not carry the report text.
 
 When the task has no evidence requirement in metadata, the hook passes silently.
 

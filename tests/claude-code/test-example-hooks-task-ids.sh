@@ -1,0 +1,236 @@
+#!/usr/bin/env bash
+# Test: example hooks key tasks by the native id from the TaskCreate result, so
+# a TaskCreate that a hook blocked does not shift later ids (#59). Also: an
+# async launch is not a report and a deleted blocker releases (#60).
+# Deterministic, no LLM.
+set -uo pipefail
+
+REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+HOOKS="$REPO_ROOT/hooks/examples"
+WORK=$(mktemp -d)
+FAILED=0
+# shellcheck disable=SC2064
+trap "rm -rf '$WORK'" EXIT
+export SUPERPOWERS_USERGATE_TRACE_LOG="$WORK/trace.log"
+
+echo "=== Test: example hooks task ids ==="
+echo ""
+
+use() { # $1=tool_use id $2=tool $3=input JSON
+    jq -nc --arg i "$1" --arg n "$2" --argjson inp "$3" \
+        '{type:"assistant",message:{content:[{type:"tool_use",id:$i,name:$n,input:$inp}]}}'
+}
+result() { # $1=tool_use id $2=text $3=string|list $4=is_error
+    jq -nc --arg i "$1" --arg t "$2" --arg f "${3:-string}" --argjson e "${4:-false}" \
+        '{type:"user",message:{content:[{type:"tool_result",tool_use_id:$i,is_error:$e,
+          content:(if $f == "list" then [{type:"text",text:$t}] else $t end)}]}}'
+}
+text() { jq -nc --arg t "$1" '{type:"assistant",message:{content:[{type:"text",text:$t}]}}'; }
+create() { # $1=tool_use id $2=subject $3=description
+    use "$1" TaskCreate "$(jq -nc --arg s "$2" --arg d "$3" '{subject:$s,description:$d}')"
+}
+update() { use "$1" TaskUpdate "$2"; }
+fence() { printf '**Goal:** x.\n\n```json:metadata\n%s\n```' "$1"; }
+
+# Task #N with a successful result, unless the form is "none" (legacy fixture).
+task() { # $1=form $2=N $3=subject $4=description
+    create "c$2" "$3" "$4"
+    [[ "$1" == none ]] || result "c$2" "Task #$2 created successfully: $3" "$1"
+}
+draft() { # $1=form $2=tool_use id $3=error text
+    create "$2" "rejected draft" "first try, no modelTier"
+    result "$2" "${3:-PreToolUse:TaskCreate hook error: PLAN TASK MISSING MODEL TIER}" "$1" true
+}
+# Blocked drafts, placed by MODE at one of three slots in a scenario.
+MODE=none
+gap() { # $1=form $2=slot
+    case "$MODE:$2" in
+        front:front|between:mid) draft "$1" b1 ;;
+        double:front) draft "$1" b1; draft "$1" b2 ;;
+        quoting:end) draft "$1" b1 'hook error: the draft says "Task #2 created successfully"' ;;
+    esac
+}
+
+# Two good tasks; the one under test is #2.
+pair() { # $1=form $2=subject of #2 $3=description of #2
+    gap "$1" front
+    task "$1" 1 "Task 1: warmup" "x"
+    gap "$1" mid
+    task "$1" 2 "$2" "$3"
+    gap "$1" end
+}
+
+# Scenarios. Each takes the result form and prints a transcript body.
+gate_open() {
+    pair "$1" "Task 2: UI check" "$(fence '{"userGate":true,"acceptanceCriteria":["user saw it"]}')"
+    update u1 '{"taskId":"2","status":"in_progress"}'
+}
+gate_closed() {
+    gate_open "$1"
+    update u2 '{"taskId":"2","status":"completed"}'
+    text "plan complete"
+}
+dispatch() {
+    pair "$1" "Task 2: measure" "$(fence '{"model":"haiku"}')"
+    update u1 '{"taskId":"2","status":"in_progress"}'
+}
+abcompare() {
+    pair "$1" "Task 2: A/B perf" "$(fence '{"requireABCompare":true}')"
+    update u1 '{"taskId":"2","status":"in_progress"}'
+}
+blockedby() {
+    pair "$1" "Task 2: build" "y"
+    update u1 '{"taskId":"2","addBlockedBy":["1"]}'
+}
+
+# Runs a hook; sets DECISION to "<exit> <stderr>".
+decide() { # $1=hook file $2=payload JSON without transcript_path $3=transcript
+    local rc
+    jq -c --arg p "$3" '. + {transcript_path:$p}' <<<"$2" \
+        | bash "$HOOKS/$1" >/dev/null 2>"$WORK/stderr"
+    rc=$?
+    DECISION="$rc $(cat "$WORK/stderr")"
+}
+
+check() { # $1=label $2=expected exit
+    if [[ "${DECISION%% *}" == "$2" ]]; then
+        echo "  [PASS] $1"
+    else
+        echo "  [FAIL] $1 (want exit $2, got: $(head -1 <<<"$DECISION"))"
+        FAILED=1
+    fi
+}
+
+same() { # $1=hook $2=payload $3=scenario $4=expected exit
+    local form mode clean
+    for form in string list; do
+        MODE=none; "$3" "$form" > "$WORK/clean.jsonl"
+        decide "$1" "$2" "$WORK/clean.jsonl"; clean="$DECISION"
+        check "$1 $3 ($form content)" "$4"
+        for mode in front double between quoting; do
+            MODE=$mode; "$3" "$form" > "$WORK/blocked.jsonl"
+            decide "$1" "$2" "$WORK/blocked.jsonl"
+            if [[ "$DECISION" == "$clean" ]]; then
+                echo "  [PASS] $1 $3 ($form, blocked $mode): same decision"
+            else
+                echo "  [FAIL] $1 $3 ($form, blocked $mode): changed (got: $(head -1 <<<"$DECISION"))"
+                FAILED=1
+            fi
+        done
+    done
+    MODE=none; "$3" none > "$WORK/legacy.jsonl"
+    decide "$1" "$2" "$WORK/legacy.jsonl"
+    check "$1 $3 (no results, legacy 1..N)" "$4"
+}
+
+CLOSE='{"tool_name":"TaskUpdate","tool_input":{"taskId":"2","status":"completed"}'
+same post-task-complete-revalidate.sh "$CLOSE,\"hook_event_name\":\"PreToolUse\"}"  gate_open 2
+same post-task-complete-revalidate.sh "$CLOSE,\"hook_event_name\":\"PostToolUse\"}" gate_open 2
+same stop-revalidate-user-gates.sh '{}' gate_closed 2
+same pre-agent-task-dispatch-validate.sh '{"tool_name":"Agent","tool_input":{"model":"opus","prompt":"go"}}' dispatch 2
+same post-agent-return-validate.sh '{"tool_name":"Agent","tool_response":"Looks great!"}' abcompare 2
+same pre-task-blockedby-enforce.sh '{"tool_name":"TaskUpdate","tool_input":{"taskId":"2","status":"in_progress"}}' blockedby 2
+
+# --- async launches and deleted blockers (#60) ---
+
+agent() { # $1=label $2=expected exit $3=tool_response JSON
+    decide post-agent-return-validate.sh \
+        "$(jq -nc --argjson r "$3" '{tool_name:"Agent",tool_input:{},tool_response:$r}')" "$WORK/ab.jsonl"
+    check "$1" "$2"
+}
+launch() { jq -nc --arg p "$1" '{status:"async_launched",agentId:"a1",prompt:$p}'; }
+report() { # $1=prompt $2=report text
+    jq -nc --arg p "$1" --arg t "$2" '{status:"completed",prompt:$p,content:[{type:"text",text:$t}]}'
+}
+abcompare string > "$WORK/ab.jsonl"
+agent "launch without evidence words is not a report" 0 "$(launch 'Run the perf comparison')"
+agent "launch with evidence words is not a report"    0 "$(launch 'Measure baseline vs new')"
+agent "report missing axes, words only in prompt"     2 "$(report 'Measure baseline vs new' 'Looks great!')"
+agent "report covering both axes"                     0 "$(report 'go' 'baseline 8s, new 5s')"
+agent "block-list report covering both axes"          0 '[{"type":"text","text":"baseline 8s, new 5s"}]'
+agent "completed report with no text"                 2 '{"status":"completed","prompt":"baseline vs new","content":[]}'
+
+blocker() { # $1=label $2=expected exit $3=blocker status, empty = id not in transcript
+    {
+        [[ -z "$3" ]] || task string 1 "Task 1: spike" "x"
+        task string 2 "Task 2: build" "y"
+        update u1 '{"taskId":"2","addBlockedBy":["1"]}'
+        [[ -z "$3" ]] || update u2 "{\"taskId\":\"1\",\"status\":\"$3\"}"
+    } > "$WORK/blocker.jsonl"
+    decide pre-task-blockedby-enforce.sh \
+        '{"tool_name":"TaskUpdate","tool_input":{"taskId":"2","status":"in_progress"}}' "$WORK/blocker.jsonl"
+    check "$1" "$2"
+}
+blocker "deleted blocker releases"               0 deleted
+blocker "pending blocker blocks"                 2 pending
+if [[ "$DECISION" == *"status=deleted"* && "$DECISION" != *cancelled* ]]; then
+    echo "  [PASS] block message suggests status=deleted, not cancelled"
+else
+    echo "  [FAIL] block message suggests status=deleted, not cancelled"
+    FAILED=1
+fi
+blocker "in_progress blocker blocks"             2 in_progress
+blocker "blocker id not in transcript blocks"    2 ""
+
+# Only a completed (or status-less) response is a report.
+for status in remote_launched teammate_spawned; do
+    agent "$status is not a report" 0 "{\"status\":\"$status\",\"prompt\":\"go\"}"
+done
+agent "object without status is judged" 2 '{"content":[{"type":"text","text":"Looks great!"}]}'
+
+# Auto mode: the report went through SubagentHandback, content holds only a note.
+note='This agent'\''s report was delivered to you as a message from "a1b2c3" (its SubagentHandback call)'
+tail='Read it there; it is not repeated here.'
+flagged="$note, under a SECURITY WARNING from auto mode $(jq -nr '"\u2014"') the warning above the report says why. $tail"
+agent "hand-back note passes"                 0 "$(report go "$note. $tail")"
+agent "flagged hand-back note passes"         0 "$(report go "$flagged")"
+agent "note plus other text is still judged"  2 "$(report go "$note. $tail Looks great!")"
+agent "report that quotes the note is judged" 2 "$(report go "I saw: $note. $tail")"
+
+# A TaskUpdate whose result is an error did not happen.
+failed_update() { # $1=label $2=expected exit $3=first update or empty $4=rejected update
+    {
+        task string 1 "Task 1: spike" "x"
+        task string 2 "Task 2: build" "y"
+        [[ -z "$3" ]] || { update u1 "$3"; result u1 "Updated task" string; }
+        update u2 "$4"
+        result u2 "PreToolUse:TaskUpdate hook error: BLOCKED" string true
+    } > "$WORK/blocker.jsonl"
+    decide pre-task-blockedby-enforce.sh \
+        '{"tool_name":"TaskUpdate","tool_input":{"taskId":"2","status":"in_progress"}}' "$WORK/blocker.jsonl"
+    check "$1" "$2"
+}
+LINK='{"taskId":"2","addBlockedBy":["1"]}'
+failed_update "rejected completed does not release"  2 "$LINK" '{"taskId":"1","status":"completed"}'
+failed_update "rejected deleted does not release"    2 "$LINK" '{"taskId":"1","status":"deleted"}'
+failed_update "rejected unlink does not release"     2 "$LINK" '{"taskId":"2","blockedBy":[]}'
+failed_update "rejected link does not block"         0 ""      "$LINK"
+
+blocker "block message keeps user gates" 2 pending
+if [[ "$DECISION" == *"user gate is never deleted"* && "$DECISION" == *"ask the user instead"* ]]; then
+    echo "  [PASS] block message: a user gate is never deleted"
+else
+    echo "  [FAIL] block message: a user gate is never deleted"
+    FAILED=1
+fi
+
+{
+    task string 1 "Task 1: plain" "x"
+    update u1 '{"taskId":"1","status":"in_progress"}'
+} > "$WORK/silent.jsonl"
+decide post-task-complete-revalidate.sh \
+    '{"hook_event_name":"PostToolUse","tool_name":"TaskUpdate","tool_input":{"taskId":"1","status":"completed"}}' "$WORK/silent.jsonl"
+check "silent close still flagged" 2
+if [[ "$DECISION" == *"status=deleted"* && "$DECISION" != *cancelled* ]]; then
+    echo "  [PASS] silent-close message suggests status=deleted"
+else
+    echo "  [FAIL] silent-close message suggests status=deleted"
+    FAILED=1
+fi
+
+echo ""
+if [[ "$FAILED" -ne 0 ]]; then
+    echo "=== FAILED ==="
+    exit 1
+fi
+echo "=== All tests passed ==="
