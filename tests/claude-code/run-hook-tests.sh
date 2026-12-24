@@ -34,6 +34,7 @@ TIMEOUT_SECS=60
 
 SUITES=(
     test-effort-routing-hook.sh
+    test-example-hooks-task-ids.sh
     test-handoff-guard.sh
     test-hooks-json-shell.sh
     test-model-routing-hook.sh
