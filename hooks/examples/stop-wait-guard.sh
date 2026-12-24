@@ -32,7 +32,8 @@
 #      block, no AskUserQuestion.
 #   3. That text contains a wait phrase (list below).
 #   4. A native task is in_progress for this session
-#      (~/.claude/tasks/session-<sid8>/*.json).
+#      (<tasks>/session-<sid8>/*.json or <tasks>/<session-id>/*.json, where
+#      <tasks> is ${CLAUDE_CONFIG_DIR:-~/.claude}/tasks).
 #
 # The block message does not argue. It quotes the wait sentence back,
 # then re-states the in_progress task exactly as the plan wrote it: the
@@ -88,14 +89,17 @@ if [[ "$STOP_ACTIVE" == "true" ]]; then
 fi
 
 [[ -z "$TRANSCRIPT_PATH" || ! -f "$TRANSCRIPT_PATH" ]] && exit 0
-TASKS_DIR="${SUPERPOWERS_TASKS_DIR:-$HOME/.claude/tasks}/session-$SID8"
+TASKS_BASE="${SUPERPOWERS_TASKS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/tasks}"
+# Read both layouts: interactive sessions use session-<sid8> (often empty), headless the full id.
+TASKS_DIR="$TASKS_BASE/session-$SID8"
+TASKS_DIR_FULL="$TASKS_BASE/$SESSION_ID"
 
 # One python pass over transcript + task store. Prints a small report the
 # bash side turns into the block message. Line 1: verdict. The rest: fields.
-REPORT=$(python3 - "$TRANSCRIPT_PATH" "$TASKS_DIR" <<'PYEOF'
+REPORT=$(python3 - "$TRANSCRIPT_PATH" "$TASKS_DIR" "$TASKS_DIR_FULL" <<'PYEOF'
 import json, sys, re, glob, os
 
-path, tasks_dir = sys.argv[1], sys.argv[2]
+path, tasks_dirs = sys.argv[1], sys.argv[2:]
 
 WAIT = re.compile(
     r"(waiting (on|for|out)|wait for|I['’]ll continue|will continue|will proceed|"
@@ -167,12 +171,12 @@ end = min(end_candidates) + 1 if end_candidates else len(text)
 sentence = re.sub(r"\s+", " ", text[start:end]).strip()[:240]
 
 tasks = []
-for fp in sorted(glob.glob(os.path.join(tasks_dir, "*.json"))):
+for fp in [p for d in tasks_dirs for p in sorted(glob.glob(os.path.join(glob.escape(d), "*.json")))]:
     try:
         tk = json.load(open(fp))
     except Exception:
         continue
-    if tk.get("status") == "in_progress":
+    if isinstance(tk, dict) and tk.get("status") == "in_progress":
         tasks.append(tk)
 if not tasks:
     print("allow|no-in-progress-task"); sys.exit(0)
@@ -210,7 +214,7 @@ case "$VERDICT" in
     *) trace "${VERDICT}"; exit 0 ;;
 esac
 
-trace "$VERDICT | tasks_dir=$TASKS_DIR"
+trace "$VERDICT | tasks_dirs=$TASKS_DIR,$TASKS_DIR_FULL"
 
 {
     echo "TURN ENDED ON A WAIT WHILE A PLAN TASK IS IN PROGRESS"

@@ -35,6 +35,24 @@ TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null | tr -d '\r'
 RESPONSE=$(echo "$INPUT" | jq -r '.tool_response // .tool_result // empty' 2>/dev/null | tr -d '\r')
 [[ -z "$RESPONSE" ]] && { trace "?" "skip" "no-response"; exit 0; }
 
+# Only a completed response carries a report. Any other status is a launch or a
+# spawn. A string, or an object without status, is judged as a report.
+AGENT_STATUS=$(echo "$INPUT" | jq -r '(.tool_response // .tool_result) | objects | .status // empty' 2>/dev/null | tr -d '\r')
+[[ -n "$AGENT_STATUS" && "$AGENT_STATUS" != "completed" ]] && { trace "?" "skip" "status=$AGENT_STATUS"; exit 0; }
+
+# Scan the report text only: the response object also echoes the prompt.
+REPORT=$(echo "$INPUT" | jq -r '(.tool_response // .tool_result)
+    | if type == "object" then (if has("content") then .content else del(.prompt) end) else . end
+    | if type == "array" then map(if type == "object" then .text // empty else . end) | join("\n") else . end' 2>/dev/null | tr -d '\r')
+
+# Auto mode: a report sent through SubagentHandback leaves only this note here.
+# Skip when the note is the whole text (wording from Claude Code 2.1.358).
+HANDBACK_RE='\AThis agent\x27s report was delivered to you as a message from "[^"\n]*" \(its SubagentHandback call\)(\.|, under a SECURITY WARNING from auto mode \x{2014} the warning above the report says why\.) Read it there; it is not repeated here\.\s*\z'
+if printf '%s' "$REPORT" | jq -Rse --arg re "$HANDBACK_RE" 'test($re)' >/dev/null 2>&1; then
+    trace "?" "skip" "handback-note"
+    exit 0
+fi
+
 TRANSCRIPT_PATH=$(echo "$INPUT" | jq -r '.transcript_path // empty' 2>/dev/null | tr -d '\r')
 [[ -z "$TRANSCRIPT_PATH" || ! -f "$TRANSCRIPT_PATH" ]] && { trace "?" "skip" "no-transcript"; exit 0; }
 
@@ -164,7 +182,7 @@ for i, tokens in enumerate(axes):
     if not re.search(pattern, response, re.IGNORECASE):
         missing.append({"index": i, "tokens": tokens})
 print(json.dumps(missing))
-' "$RESPONSE" "$AXES_JSON" 2>/dev/null || echo "[]"; } | tr -d '\r')
+' "$REPORT" "$AXES_JSON" 2>/dev/null || echo "[]"; } | tr -d '\r')
 
 MISSING_COUNT=$(echo "$MISSING_JSON" | jq -r 'length // 0' 2>/dev/null | tr -d '\r')
 
