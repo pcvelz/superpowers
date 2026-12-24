@@ -13,6 +13,11 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 source "$SCRIPT_DIR/test-helpers.sh"
 
 CLAUDE_PROMPT_TIMEOUT="${CLAUDE_PROMPT_TIMEOUT:-90}"
+PLUGIN_UNDER_TEST="$(cd "$SCRIPT_DIR/../.." && pwd)"
+# A fixed-format answer must be the whole line.
+END='\.\{0,1\}[[:space:]]*$'
+# Drop markdown decoration (bold, backticks, bullet, indent) before matching.
+plain() { sed -e 's/[*`]//g' -e 's/^[[:space:]]*//' -e 's/^[-+][[:space:]]\{1,\}//'; }
 
 echo "=== Test: subagent-driven-development skill ==="
 echo ""
@@ -20,7 +25,20 @@ echo ""
 # Test 1: Verify skill can be loaded
 echo "Test 1: Skill loading..."
 
-output=$(run_claude "What is the subagent-driven-development skill? Describe its key steps briefly." "$CLAUDE_PROMPT_TIMEOUT")
+PLUGIN_DEBUG_FILE=$(mktemp)
+output=$(run_claude "What is the subagent-driven-development skill? Describe its key steps briefly. Then end with exactly this line, as plain text:
+Controller begins by: <loading the plan or dispatching an implementer>" "$CLAUDE_PROMPT_TIMEOUT")
+output=$(printf '%s\n' "$output" | plain)
+
+# The debug log of that same call names the directory the skills came from.
+if grep -qF "skillsPath: $PLUGIN_UNDER_TEST/skills" "$PLUGIN_DEBUG_FILE"; then
+    echo "  [PASS] Plugin loaded from the tree under test"
+else
+    echo "  [FAIL] Plugin not loaded from $PLUGIN_UNDER_TEST (see $PLUGIN_DEBUG_FILE)"
+    exit 1
+fi
+rm -f "$PLUGIN_DEBUG_FILE"
+PLUGIN_DEBUG_FILE=""
 
 if assert_contains "$output" "subagent-driven-development\|Subagent-Driven Development\|Subagent Driven" "Skill is recognized"; then
     : # pass
@@ -28,7 +46,7 @@ else
     exit 1
 fi
 
-if assert_contains "$output" "Load Plan\|read.*plan\|extract.*tasks" "Mentions loading plan"; then
+if assert_contains "$output" "^Controller begins by: loading the plan$END" "Mentions loading plan"; then
     : # pass
 else
     exit 1
@@ -75,15 +93,18 @@ echo ""
 # Test 4: Verify plan is read once
 echo "Test 4: Plan reading efficiency..."
 
-output=$(run_claude "In subagent-driven-development, how many times should the controller read the plan file? When does this happen?" "$CLAUDE_PROMPT_TIMEOUT")
+output=$(run_claude "In subagent-driven-development, how many times should the controller read the plan file, and when? Answer using exactly this structure, as plain text:
+Controller reads plan file: <once or once per task>
+Plan is read: <before each task, before the first task, or after the last task>" "$CLAUDE_PROMPT_TIMEOUT")
+output=$(printf '%s\n' "$output" | plain)
 
-if assert_contains "$output" "once\|one time\|single" "Read plan once"; then
+if assert_contains "$output" "^Controller reads plan file: once$END" "Read plan once"; then
     : # pass
 else
     exit 1
 fi
 
-if assert_contains "$output" "Step 1\|beginning\|start\|Load Plan\|Setup" "Read at beginning"; then
+if assert_contains "$output" "^Plan is read: before the first task$END" "Read at beginning"; then
     : # pass
 else
     exit 1
@@ -94,15 +115,18 @@ echo ""
 # Test 5: Verify spec compliance reviewer is skeptical
 echo "Test 5: Spec compliance reviewer mindset..."
 
-output=$(run_claude "What is the spec compliance reviewer's attitude toward the implementer's report in subagent-driven-development?" "$CLAUDE_PROMPT_TIMEOUT")
+output=$(run_claude "What is the spec compliance reviewer's attitude toward the implementer's report in subagent-driven-development? Answer using exactly this structure, as plain text:
+Reviewer treats the report as: <trusted or unverified>
+Reviewer checks its claims against: <the code diff or the report itself>" "$CLAUDE_PROMPT_TIMEOUT")
+output=$(printf '%s\n' "$output" | plain)
 
-if assert_contains "$output" "not.*trust\|don't trust\|skeptical\|verify.*independently\|suspiciously" "Reviewer is skeptical"; then
+if assert_contains "$output" "^Reviewer treats the report as: unverified$END" "Reviewer is skeptical"; then
     : # pass
 else
     exit 1
 fi
 
-if assert_contains "$output" "read.*code\|inspect.*code\|verify.*code\|read.*diff\|trust.*diff\|verify.*diff\|check.*against.*diff" "Reviewer reads code"; then
+if assert_contains "$output" "^Reviewer checks its claims against: the code diff$END" "Reviewer reads code"; then
     : # pass
 else
     exit 1
@@ -113,15 +137,18 @@ echo ""
 # Test 6: Verify review loops
 echo "Test 6: Review loop requirements..."
 
-output=$(run_claude "In subagent-driven-development, what happens if a reviewer finds issues? Is it a one-time review or a loop?" "$CLAUDE_PROMPT_TIMEOUT")
+output=$(run_claude "In subagent-driven-development, what happens if a reviewer finds issues? Answer using exactly this structure, as plain text:
+Review process: <one-time review or review loop>
+First-round issues are fixed by: <the controller, the implementer, or the reviewer>" "$CLAUDE_PROMPT_TIMEOUT")
+output=$(printf '%s\n' "$output" | plain)
 
-if assert_contains "$output" "loop\|again\|repeat\|until.*approved\|until.*compliant" "Review loops mentioned"; then
+if assert_contains "$output" "^Review process: review loop$END" "Review loops mentioned"; then
     : # pass
 else
     exit 1
 fi
 
-if assert_contains "$output" "implementer.*fix\|fix.*issues\|fix loop\|fix round\|fix dispatch" "Implementer fixes issues"; then
+if assert_contains "$output" "^First-round issues are fixed by: the implementer$END" "Implementer fixes issues"; then
     : # pass
 else
     exit 1
@@ -135,11 +162,12 @@ echo "Test 7: Task context provision..."
 output=$(run_claude "In subagent-driven-development, how does the controller provide task information to the implementer subagent? Answer using exactly this structure:
 Controller provides: <directly or by file>
 Implementer must read plan file: <yes or no>" "$CLAUDE_PROMPT_TIMEOUT")
+output=$(printf '%s\n' "$output" | plain)
 
 # Since upstream v7.0.1 the controller may also hand over the task's full text
 # as an extracted brief file (scripts/task-brief); the invariant is the next
 # assertion: the implementer never reads the plan file itself.
-if assert_contains "$output" "provide.*directly\|full.*text\|paste\|include.*prompt\|task.brief\|brief.*file" "Provides the task text (inline or as a task brief)"; then
+if assert_contains "$output" "^Controller provides: \(directly\|by file\)$END" "Provides the task text (inline or as a task brief)"; then
     : # pass
 else
     exit 1
