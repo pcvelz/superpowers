@@ -51,8 +51,21 @@ FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.cwd // ""), (.to
 #    wins entirely, no merging - same lookup as session-start and the routing
 #    gate.
 CWD="${CWD:-$PWD}"
-WORKFLOW_FILE="$CWD/docs/superpowers/workflow.json"
+# Folders that can hold project settings. Without project-lookup only the
+# user-level settings apply.
+case "$0" in
+    */*|*\\*) SCRIPT_DIR="${0%[/\\]*}" ;;
+    *) SCRIPT_DIR="." ;;
+esac
+find_project_path() { project_path=""; return 1; }
+if [[ -r "$SCRIPT_DIR/project-lookup" ]]; then
+    # shellcheck source=/dev/null
+    . "$SCRIPT_DIR/project-lookup"
+    list_project_dirs "$CWD" "${CLAUDE_PROJECT_DIR:-}"
+fi
+WORKFLOW_FILE=""
 WORKFLOW_LABEL="docs/superpowers/workflow.json"
+if find_project_path "$WORKFLOW_LABEL"; then WORKFLOW_FILE="$project_path"; fi
 if [[ ! -f "$WORKFLOW_FILE" ]]; then
     WORKFLOW_FILE="$HOME/.claude/superpowers/workflow.json"
     WORKFLOW_LABEL="~/.claude/superpowers/workflow.json"

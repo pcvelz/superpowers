@@ -19,6 +19,15 @@ case "$0" in
 esac
 PLUGIN_ROOT="${SCRIPT_DIR}/.."
 
+# Project settings are looked up in the folders project-lookup lists. Without
+# that file only the user-level settings apply.
+find_project_path() { project_path=""; return 1; }
+if [ -r "${SCRIPT_DIR}/project-lookup" ]; then
+    # shellcheck source=/dev/null
+    . "${SCRIPT_DIR}/project-lookup"
+    list_project_dirs "$PWD" "${CLAUDE_PROJECT_DIR:-}"
+fi
+
 # Model routing opt-in notice — when the project carries the routing file, or
 # a user-level default exists at ~/.claude/superpowers/ (project file wins).
 # Knowledge is injected here so agents never depend on voluntarily reading docs.
@@ -57,8 +66,9 @@ regex_group1() {
     fi
 }
 routing_message=""
-routing_file="${PWD}/docs/superpowers/model-routing.json"
+routing_file=""
 routing_label="docs/superpowers/model-routing.json"
+if find_project_path "$routing_label"; then routing_file="$project_path"; fi
 if [ ! -f "$routing_file" ]; then
     # User-level default: applies to every project without a project file.
     routing_file="${HOME}/.claude/superpowers/model-routing.json"
@@ -127,8 +137,9 @@ fi
 # Absent file, absent key, or any value other than "at-end" → no notice,
 # byte-identical default behavior (per-task commits). Fail-open throughout.
 workflow_message=""
-workflow_file="${PWD}/docs/superpowers/workflow.json"
+workflow_file=""
 workflow_label="docs/superpowers/workflow.json"
+if find_project_path "$workflow_label"; then workflow_file="$project_path"; fi
 if [ ! -f "$workflow_file" ]; then
     # User-level default: applies to every project without a project file.
     workflow_file="${HOME}/.claude/superpowers/workflow.json"

@@ -24,7 +24,8 @@
 #      `model:` from .claude/agents/<type>.md (project then user) and run the
 #      tier check against it; unresolvable or `inherit` → allow (fail-open).
 #   4. Routing file absent or unparseable → allow (dormant / fail-open).
-#      Lookup: <cwd>/docs/superpowers/model-routing.json first, else
+#      Lookup: docs/superpowers/model-routing.json in the project's folders
+#      (see project-lookup) first, else
 #      $HOME/.claude/superpowers/model-routing.json (user-level default).
 #      First file found wins entirely; no merging.
 #   5. No in_progress task, or task has neither "model" nor "modelTier" → allow.
@@ -101,8 +102,12 @@ FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.tool_input.model
 # there it could never resolve, so it was dead code by construction.
 resolve_agent_key() {
     local type="$1" key="$2" def val=""
-    for def in "${CWD:-$PWD}/.claude/agents/$type.md" \
-               "$HOME/.claude/agents/$type.md"; do
+    local defs=() dir
+    while IFS= read -r dir; do
+        if [[ -n "$dir" ]]; then defs+=("$dir/.claude/agents/$type.md"); fi
+    done <<< "$project_dirs"
+    defs+=("$HOME/.claude/agents/$type.md")
+    for def in "${defs[@]}"; do
         [[ -f "$def" ]] || continue
         val=$(awk '/^---$/{n++; next} n==1' "$def" 2>/dev/null \
               | sed -n "s/^$key:[[:space:]]*//p" | head -1 \
@@ -120,8 +125,22 @@ resolve_agent_key() {
 
 # Locate routing file: project first, then user-level default. First found wins.
 [[ -z "$CWD" ]] && CWD="$PWD"
-ROUTING_FILE="$CWD/docs/superpowers/model-routing.json"
+# Folders that can hold project settings. Without project-lookup only the
+# user-level settings apply.
+case "$0" in
+    */*|*\\*) SCRIPT_DIR="${0%[/\\]*}" ;;
+    *) SCRIPT_DIR="." ;;
+esac
+project_dirs=""
+find_project_path() { project_path=""; return 1; }
+if [[ -r "$SCRIPT_DIR/project-lookup" ]]; then
+    # shellcheck source=/dev/null
+    . "$SCRIPT_DIR/project-lookup"
+    list_project_dirs "$CWD" "${CLAUDE_PROJECT_DIR:-}"
+fi
+ROUTING_FILE=""
 ROUTING_LABEL="docs/superpowers/model-routing.json"
+if find_project_path "$ROUTING_LABEL"; then ROUTING_FILE="$project_path"; fi
 if [[ ! -f "$ROUTING_FILE" ]]; then
     ROUTING_FILE="$HOME/.claude/superpowers/model-routing.json"
     ROUTING_LABEL="~/.claude/superpowers/model-routing.json"

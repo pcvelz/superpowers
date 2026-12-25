@@ -9,19 +9,31 @@
 #
 # Mechanics: hooks/onboard-features.json (shipped, next to this script) lists
 # the known keys per config file. For each config file that EXISTS (project
-# docs/superpowers/ first, else ~/.claude/superpowers/), any manifest key not
-# present in the file is drift -> one compact additionalContext line naming it.
+# docs/superpowers/ first, see project-lookup, else ~/.claude/superpowers/),
+# any manifest key not present in the file is drift -> one compact
+# additionalContext line naming it.
 # A file the user never created is skipped: they opted out of that whole
 # feature area, silence is correct. No drift -> empty output. Fail-open on
 # every read error.
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case "$0" in
+  */*|*\\*) SCRIPT_DIR="${0%[/\\]*}" ;;
+  *) SCRIPT_DIR="." ;;
+esac
 MANIFEST="${SCRIPT_DIR}/onboard-features.json"
 [ -f "$MANIFEST" ] || exit 0
 
+find_project_path() { project_path=""; return 1; }
+if [ -r "${SCRIPT_DIR}/project-lookup" ]; then
+    # shellcheck source=/dev/null
+    . "${SCRIPT_DIR}/project-lookup"
+    list_project_dirs "$PWD" "${CLAUDE_PROJECT_DIR:-}"
+fi
+
 drift=""
 for fname in "workflow.json" "model-routing.json"; do
-    cfg="${PWD}/docs/superpowers/${fname}"
+    cfg=""
+    if find_project_path "docs/superpowers/${fname}"; then cfg="$project_path"; fi
     [ -f "$cfg" ] || cfg="${HOME}/.claude/superpowers/${fname}"
     [ -f "$cfg" ] || continue
     # Keys for this file from the manifest line: "workflow.json": ["a", "b"]

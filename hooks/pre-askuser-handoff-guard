@@ -17,7 +17,7 @@
 # Decision order:
 #   1. SUPERPOWERS_ROUTING_GUARD=0 → allow.
 #   2. tool_name != "AskUserQuestion" → allow.
-#   3. Routing file absent (two-location lookup, same as sibling gates) → allow (dormant).
+#   3. Routing file absent (project, then user level, same as sibling gates) → allow (dormant).
 #   4. Scan transcript: compute arm_pos (last writing-plans signal + TaskCreate after it).
 #      Not armed → allow. Once work on the plan has started, the handoff is over:
 #      an Agent dispatch or a task set to in_progress after the plan's last
@@ -69,7 +69,20 @@ FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.cwd // ""), (.tr
 
 # Locate routing file: project first, then user-level default. First found wins.
 [[ -z "$CWD" ]] && CWD="$PWD"
-ROUTING_FILE="$CWD/docs/superpowers/model-routing.json"
+# Folders that can hold project settings. Without project-lookup only the
+# user-level settings apply.
+case "$0" in
+    */*|*\\*) SCRIPT_DIR="${0%[/\\]*}" ;;
+    *) SCRIPT_DIR="." ;;
+esac
+find_project_path() { project_path=""; return 1; }
+if [[ -r "$SCRIPT_DIR/project-lookup" ]]; then
+    # shellcheck source=/dev/null
+    . "$SCRIPT_DIR/project-lookup"
+    list_project_dirs "$CWD" "${CLAUDE_PROJECT_DIR:-}"
+fi
+ROUTING_FILE=""
+if find_project_path docs/superpowers/model-routing.json; then ROUTING_FILE="$project_path"; fi
 if [[ ! -f "$ROUTING_FILE" ]]; then
     ROUTING_FILE="$HOME/.claude/superpowers/model-routing.json"
 fi
