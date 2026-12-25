@@ -25,6 +25,9 @@ set -uo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 
+# A session's own project and config folders must not leak into the suites.
+unset CLAUDE_PROJECT_DIR CLAUDE_CONFIG_DIR
+
 QUIET=false
 [[ "${1:-}" == "--quiet" ]] && QUIET=true
 
@@ -38,10 +41,13 @@ SUITES=(
     test-handoff-guard.sh
     test-hooks-json-shell.sh
     test-model-routing-hook.sh
+    test-onboard-drift.sh
     test-pre-commit-check-tasks.sh
+    test-project-lookup.sh
     test-run-hook-posix-sh.sh
     test-taskcreate-tier-hook.sh
     test-taskcreate-commit-strategy-hook.sh
+    test-uncommitted-work.sh
     test-user-gate-hooks.sh
     test-stop-wait-guard.sh
 )

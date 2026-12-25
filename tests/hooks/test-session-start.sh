@@ -260,6 +260,16 @@ assert_command_output \
     CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
     bash -c "cd '$noeffort_proj' && exec bash '$HOOK_UNDER_TEST'"
 
+enforce_proj="$(make_routing_project enforce-effort '{"mechanical":"haiku","standard":"sonnet","frontier":"inherit","enforceEffort": true}')"
+assert_command_output \
+    "enforced effort notice names the Agent effort parameter" \
+    "nested" \
+    "takes the effort of the call" \
+    "has no effort parameter" \
+    "$(make_home enforce-effort)" \
+    CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
+    bash -c "cd '$enforce_proj' && exec bash '$HOOK_UNDER_TEST'"
+
 novanilla_home="$(make_home vanilla-no-routing)"
 novanilla_proj="$TEST_ROOT/vanilla-no-routing/project"
 mkdir -p "$novanilla_proj"
@@ -271,6 +281,26 @@ assert_command_output \
     "$novanilla_home" \
     CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
     bash -c "cd '$novanilla_proj' && exec bash '$HOOK_UNDER_TEST'"
+at_end_proj="$TEST_ROOT/at-end/project"
+mkdir -p "$at_end_proj/docs/superpowers"
+printf '%s\n' '{"commitStrategy":"at-end"}' > "$at_end_proj/docs/superpowers/workflow.json"
+assert_command_output \
+    "at-end notice names the scripts that package uncommitted work" \
+    "nested" \
+    "record BASE with subagent-driven-development's \`scripts/worktree-snapshot\` (not HEAD), package the task with \`scripts/review-package --uncommitted PLAN_FILE BASE\`" \
+    "" \
+    "$(make_home at-end)" \
+    CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
+    bash -c "cd '$at_end_proj' && exec bash '$HOOK_UNDER_TEST'"
+assert_command_output \
+    "at-end notice says to run both scripts by their absolute paths" \
+    "nested" \
+    "Run each with bash and its absolute path, from the working tree you're executing in." \
+    "" \
+    "$(make_home at-end-paths)" \
+    CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
+    bash -c "cd '$at_end_proj' && exec bash '$HOOK_UNDER_TEST'"
+
 # Regression for #2310: Claude Code can spawn SessionStart:startup hooks with
 # a broken/empty PATH (anthropics/claude-code#43127). session-start and
 # run-hook.cmd's Unix half both shell out to external binaries (dirname, cat)

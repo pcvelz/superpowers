@@ -55,6 +55,7 @@ HOOK="$REPO_ROOT/hooks/pre-agent-model-routing"
 WORK=$(mktemp -d)
 export SUPERPOWERS_USERGATE_TRACE_LOG="$WORK/trace.log"
 FAILED=0
+unset CLAUDE_PROJECT_DIR CLAUDE_CONFIG_DIR
 # shellcheck disable=SC2064
 trap "rm -rf '$WORK'" EXIT
 
@@ -224,7 +225,7 @@ EOF
 # CLAUDE_PLUGIN_ROOT="$REPO_ROOT" -- those definitions pin `effort:` but
 # deliberately carry NO `model:` key ("Model comes from the dispatch" per
 # their own description), so they exercise a DIFFERENT branch than
-# worker-alpha/beta/epsilon above: since resolve_agent_key("model") comes back
+# worker-alpha/beta/epsilon above: since resolve_agent_def leaves DEF_MODEL
 # empty, they never take the "definition carries its own model" branch at
 # all -- they either fall into the "opted into routing" branch (when the call
 # passes an explicit model param) or the "no model anywhere, fail-open"
@@ -414,7 +415,7 @@ echo "Test 8: plugin-scoped subagent_type resolves NOWHERE - the plugin ships no
 # named agents (precedent: commit 8d9d82b removed the last one and the agents/
 # directory with it), and the effort definitions that make enforcement usable
 # are written by /onboard into <cwd>/.claude/agents or ~/.claude/agents - the
-# two paths resolve_agent_key already searched before this feature existed.
+# two places resolve_agent_def searches.
 #
 # A third plugin-root path was tried and removed: with nothing shipped there it
 # could never resolve, so it was dead code by construction. Here that is made
@@ -479,6 +480,88 @@ assert_stderr_contains "blocked by the MODEL-tier check, not the effort check" "
 assert_stderr_contains "names the violating model" "model='opus'"
 assert_trace_contains "effort itself passed (medium is the reviewer-tier effort)" "effort-match tiers=mechanical effort=medium"
 assert_trace_contains "model-tier check is what actually blocked" "tier-mismatch"
+echo ""
+
+# ---------------------------------------------------------------------------
+# The effort parameter of the Agent call, and definitions found by name
+# ---------------------------------------------------------------------------
+
+# Usage: dispatch <tool_input-json> [project-dir]
+dispatch() {
+    local input
+    input=$(printf '{"tool_name":"Agent","tool_input":%s,"transcript_path":"%s","cwd":"%s"}' \
+        "$1" "$WORK/tier-mechanical.jsonl" "${2:-$WORK/project}")
+    : > "$SUPERPOWERS_USERGATE_TRACE_LOG"
+    run_hook "$input"
+}
+
+# Usage: write_def <file> <frontmatter line>...
+write_def() {
+    local file="$1"; shift
+    mkdir -p "$(dirname "$file")"
+    printf '%s\n' '---' "$@" '---' '' 'Body.' > "$file"
+}
+
+PROJECT_AGENTS="$WORK/project/.claude/agents"
+
+echo "Test 13: the call's effort parameter wins over the definition"
+rc=$(dispatch '{"subagent_type":"general-purpose","model":"haiku","effort":"low","prompt":"go"}')
+assert "general-purpose with effort=low passes" "0" "$rc"
+assert_trace_contains "a real effort verdict" "effort-match"
+rc=$(dispatch '{"model":"haiku","effort":"low","prompt":"go"}')
+assert "no subagent_type with effort=low passes" "0" "$rc"
+rc=$(dispatch '{"subagent_type":"worker-alpha","model":"haiku","effort":"high","prompt":"go"}')
+assert "effort=high on a low-pinned type blocks" "2" "$rc"
+assert_stderr_contains "names the effort of the call" "resolves to effort 'high'"
+rc=$(dispatch '{"subagent_type":"worker-zeta","effort":"low","prompt":"go"}')
+assert "effort=low on a high-pinned type passes" "0" "$rc"
+rc=$(dispatch '{"subagent_type":"other:thing","model":"haiku","effort":"low","prompt":"go"}')
+assert "plugin type with effort=low passes" "0" "$rc"
+rc=$(dispatch '{"subagent_type":"fork","effort":"low","prompt":"go"}')
+assert "a fork ignores the parameter" "2" "$rc"
+assert_stderr_contains "fork is judged as unpinned" "pins no effort at all"
+rc=$(dispatch '{"subagent_type":"general-purpose","model":"opus","effort":"low","prompt":"go"}')
+assert "the parameter does not skip the model check" "2" "$rc"
+assert_stderr_contains "blocked by the model check" "DOES NOT MATCH TASK MODEL TIER"
+write_def "$AGENTS_DIR/worker-bare.md" "name: worker-bare"
+rc=$(dispatch '{"subagent_type":"worker-bare","model":"opus","effort":"low","prompt":"go"}')
+assert "type pinning neither key keeps its model exemption" "0" "$rc"
+echo ""
+
+echo "Test 14: definitions are found by name:, in subfolders too"
+write_def "$PROJECT_AGENTS/impl/quick.md" "name: quick-implementer" "effort: low"
+rc=$(dispatch '{"subagent_type":"quick-implementer","model":"haiku","prompt":"go"}')
+assert "definition in a subfolder, file named differently" "0" "$rc"
+
+SPACED="$WORK/spaced repo"
+mkdir -p "$SPACED/docs/superpowers" "$SPACED/.claude"
+cp "$ROUTING_DIR/model-routing.json" "$SPACED/docs/superpowers/"
+write_def "$WORK/shared agents/impl/quick.md" "name: quick-implementer" "effort: low"
+ln -s "$WORK/shared agents" "$SPACED/.claude/agents"
+rc=$(dispatch '{"subagent_type":"quick-implementer","model":"haiku","prompt":"go"}' "$SPACED")
+assert "symlinked agents folder in a path with a space" "0" "$rc"
+
+write_def "$PROJECT_AGENTS/decoy.md" "name: something-else" "effort: low"
+rc=$(dispatch '{"subagent_type":"decoy","model":"haiku","prompt":"go"}')
+assert "a filename is not the name when name: says otherwise" "2" "$rc"
+
+write_def "$PROJECT_AGENTS/nameless.md" "effort: low"
+rc=$(dispatch '{"subagent_type":"nameless","model":"haiku","prompt":"go"}')
+assert "a file without name: goes by its filename" "0" "$rc"
+
+write_def "$PROJECT_AGENTS/borrower.md" "name: borrower" "model: haiku"
+write_def "$AGENTS_DIR/borrower.md" "name: borrower" "effort: low"
+rc=$(dispatch '{"subagent_type":"borrower","prompt":"go"}')
+assert "a project definition borrows no key from a user-level one" "2" "$rc"
+
+printf -- '---\r\nname: worker-crlf\r\nmodel: haiku\r\n---\r\n' > "$AGENTS_DIR/worker-crlf.md"
+rc=$(dispatch '{"subagent_type":"worker-crlf","model":"opus","prompt":"go"}' "$WORK/project-noenforce")
+assert "enforcement off and a passed model: exempt without reading the definition" "0" "$rc"
+mkdir -p "$WORK/project-noenforce/.claude/agents"
+printf -- '---\r\nname: worker-crlf-project\r\nmodel: opus\r\n---\r\n' > "$WORK/project-noenforce/.claude/agents/worker-crlf-project.md"
+rc=$(dispatch '{"subagent_type":"worker-crlf-project","prompt":"go"}' "$WORK/project-noenforce")
+assert "CRLF definition is read but pins nothing, so no model to check" "0" "$rc"
+assert_trace_contains "the CRLF pin resolved empty" "custom-agent-type-unresolved"
 echo ""
 
 echo "=== Summary: $FAILED failure(s) ==="

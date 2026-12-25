@@ -120,19 +120,19 @@ AskUserQuestion:
       - label: "Set my own per-tier values"
         description: "Choose an effort (low/medium/high/inherit) per tier; your values are written and labeled user-set."
       - label: "Pin and enforce the map"
-        description: "Write the recommended map AND turn on the dispatch gate for effort: a subagent dispatch that does not pin the tier's effort is blocked, same as a wrong model is. Requires dispatching through an effort-pinned agent type."
+        description: "Write the recommended map AND turn on the dispatch gate for effort: a subagent dispatch that does not pin the tier's effort is blocked, same as a wrong model is. Requires the effort parameter on the Agent call (Claude Code 2.1.292 or newer) or an effort-pinned agent type."
   ```
 
   - **Automatic** → write the tier mapping only; no effort keys.
   - **Pin the recommended map** → add `"effort": {"mechanical": "low", "standard": "medium", "frontier": "inherit"}` to the same write.
   - **Set my own** → ask one compact follow-up (`AskUserQuestion`, one question per tier or a single multi-part question) for the three tiers, then write the chosen values as the `"effort"` map. Warn inline if a mid-tier model is set above medium (costs frontier-class money for lower fidelity).
   - **Pin and enforce** → write the same `"effort"` map AND `"enforceEffort": true`. Tell the user plainly that this changes **two** things, not one:
-    - **Effort** becomes enforced: the dispatch gate resolves the effort pinned by the dispatch's `subagent_type` (agent-definition frontmatter `effort:`) and blocks a mismatch.
+    - **Effort** becomes enforced: the dispatch gate takes the effort of the call (the Agent `effort` parameter, Claude Code 2.1.292 or newer; a fork ignores it), else the effort pinned by the dispatch's `subagent_type` (agent-definition frontmatter `effort:`), and blocks a mismatch.
     - **Model** becomes enforced for effort-pinned agent types too. An agent definition that pins `effort:` but no `model:` previously got an unconditional model exemption when the call passed a model parameter; with enforcement on, that parameter is checked against the task's tier like any other. This matters for any agent definition carrying a bare `effort:` key, including ones the user wrote for unrelated reasons. With enforcement off, the old exemption is untouched.
 
     Both dials are then checked independently. Off-switch: remove the `enforceEffort` key — that restores the previous behavior for both.
 
-    **Also write the effort-pinned agent definitions**, because enforcement is unusable without at least one. Create these three files in the scope's agents directory — `<cwd>/.claude/agents/` for this-project scope, `~/.claude/agents/` for user-level — substituting low/medium/high in each:
+    **Also write the effort-pinned agent definitions**, for dispatches that do not pass the `effort` parameter. Create these three files in the scope's agents directory — `<cwd>/.claude/agents/` for this-project scope, `~/.claude/agents/` for user-level — substituting low/medium/high in each:
 
     ```markdown
     ---
@@ -173,7 +173,7 @@ AskUserQuestion:
   - **Always subagents** → add `"parallelSession": "subagent-driven-development"` to the same write.
   - **Always inline** → add `"parallelSession": "executing-plans"` to the same write.
 
-After writing the file, tell the user: the plugin's routing gates activate immediately (they check for this file on every relevant tool call), and from the next session on a routing notice is injected at session start. No restart, no settings edits, no hook registration needed. Off-switch: delete the file. Also note: the notice includes a recommended per-tier thinking-effort map (implicit default; an `"effort"` key in the file overrides it). By default effort is advisory — the session-start notice is the whole delivery mechanism. If the user chose "Pin and enforce", it is not: the `Agent` tool has no effort parameter, but it does carry `subagent_type`, and the dispatch gate resolves that agent definition's frontmatter `effort:` and blocks a dispatch that does not match the tier's effort.
+After writing the file, tell the user: the plugin's routing gates activate immediately (they check for this file on every relevant tool call), and from the next session on a routing notice is injected at session start. No restart, no settings edits, no hook registration needed. Off-switch: delete the file. Also note: the notice includes a recommended per-tier thinking-effort map (implicit default; an `"effort"` key in the file overrides it). By default effort is advisory — the session-start notice is the whole delivery mechanism. If the user chose "Pin and enforce", it is not: the dispatch gate takes the `effort` parameter of the `Agent` call (Claude Code 2.1.292 or newer), else the frontmatter `effort:` of the `subagent_type` definition, and blocks a dispatch that does not match the tier's effort.
 
 ## Feature 3: User-Thrown Gate Enforcement Hooks
 
@@ -245,21 +245,15 @@ AskUserQuestion:
   multiSelect: false
   options:
     - label: "Per-task commits (recommended)"
-      description: "The default: every task ends with its own commit — fine-grained history, per-task rollback. Nothing is written."
+      description: "The default: every task ends with its own commit - fine-grained history, per-task rollback. A file is written only if one is needed."
     - label: "Single commit at plan end"
       description: "Tasks leave changes uncommitted; one final plan task commits the full implementation as a single commit."
 ```
 
-- **Per-task commits** → write nothing (an absent file already means per-task).
-- **Single commit at plan end** → write `workflow.json` to the scope's config target with this content:
+- **Per-task commits** → the value is `"commitStrategy": "per-task"`.
+- **Single commit at plan end** → the value is `"commitStrategy": "at-end"`.
 
-  ```json
-  {"commitStrategy": "at-end"}
-  ```
-
-After writing the file, tell the user: the plan-time side is enforced by a TaskCreate gate that blocks per-task commit steps in plan tasks (dispatch time stays advisory); delivery starts at the next session (the current session keeps per-task behavior). Off-switch: delete the file, or remove the `commitStrategy` key; runtime kill switch: `SUPERPOWERS_WORKFLOW_GUARD=0`.
-
-Then ask one follow-up in the same feature:
+Write nothing yet. Ask one follow-up in the same feature:
 
 ```yaml
 AskUserQuestion:
@@ -268,26 +262,50 @@ AskUserQuestion:
   multiSelect: false
   options:
     - label: "Just-in-time (recommended)"
-      description: "The default: offered only when a question is clearer shown than told, architectural path only. Nothing is written."
+      description: "The default: offered only when a question is clearer shown than told, architectural path only. A file is written only if one is needed."
     - label: "Always offer"
       description: "On every brainstorming path, the companion is offered as soon as the design involves a screen, layout, diagram, or comparison."
 ```
 
-- **Just-in-time** → write nothing.
-- **Always offer** → add `"visualCompanion": "always"` to the scope's `workflow.json` (create the file with just that key, or add the key to the existing object). Off-switch: remove the key or the file.
+- **Just-in-time** → the value is `"visualCompanion": "just-in-time"`.
+- **Always offer** → the value is `"visualCompanion": "always"`.
+
+**Write after both answers.** Write `workflow.json` to the scope's config target in any of these cases:
+
+- at least one answer is `"at-end"` or `"always"`;
+- the target already has that file;
+- the scope is "This project" and `~/.claude/superpowers/workflow.json` exists, because otherwise the user-level answer would still apply in this project.
+
+The file then holds both keys with the two values above, declined options included, because a missing key reads as "never asked". Keep any other key of an existing file. For example:
+
+```json
+{"commitStrategy": "at-end", "visualCompanion": "just-in-time"}
+```
+
+In every other case write nothing to the target: no file applies, so both defaults are already in effect.
+
+When you write the file, tell the user its absolute path.
+
+After writing `"commitStrategy": "at-end"`, tell the user: the plan-time side is enforced by a TaskCreate gate that blocks per-task commit steps in plan tasks (dispatch time stays advisory); delivery starts at the next session (the current session keeps per-task behavior). Off-switch: set the key to `"per-task"`, or delete the file (deleting a project file makes a user-level one apply again); runtime kill switch: `SUPERPOWERS_WORKFLOW_GUARD=0`.
+
+After writing `"visualCompanion": "always"`, tell the user the off-switch: set the key to `"just-in-time"`, or delete the file (deleting a project file makes a user-level one apply again).
 
 ## Feature 5: Plugin Auto-Update
 
 One-line intro: third-party marketplaces do NOT auto-update by default, so new `superpowers-extended-cc` releases won't reach this install on their own — you'd have to run `/plugin marketplace update` by hand each time. Enabling auto-update lets Claude Code refresh the marketplace and its plugins at startup.
 
-**This feature is the one exception to the clean-slate rule** — it checks current state before asking, because proposing a change that is already in place is noise. Auto-update is marketplace-level (there is no per-plugin toggle) and lives wherever the marketplace is registered — almost always user-level `~/.claude/settings.json`. The onboard scope choice does NOT apply here; marketplaces are registered user-wide.
+**This feature is the one exception to the clean-slate rule** - it checks current state before asking, because proposing a change that is already in place is noise. Auto-update is marketplace-level (there is no per-plugin toggle) and lives wherever the marketplace is registered - almost always the user settings file. The onboard scope choice does NOT apply here; marketplaces are registered user-wide.
 
-1. **Detect.** Read `~/.claude/settings.json` (resolve a symlink to the real target) and inspect `extraKnownMarketplaces["superpowers-extended-cc-marketplace"].autoUpdate`. If the marketplace entry is not there, check the project `<cwd>/.claude/settings.json`. Then:
+In this feature the **user settings file** is `settings.json` in `$CLAUDE_CONFIG_DIR` when that is set, else in `$HOME/.claude`.
+
+1. **Remove the old drift-check entry** (always, before Detect and whatever Detect finds). An earlier version of this command added a `SessionStart` hook for `check-onboard-drift` to the user settings file. In that file, remove every `hooks.SessionStart` entry whose `command` references `check-onboard-drift`, drop a group or array that this leaves empty, and keep everything else (resolve a symlink and edit the real target). Re-read to confirm and report what was removed. When there is no such entry, say nothing.
+
+2. **Detect.** Read the user settings file (resolve a symlink to the real target) and inspect `extraKnownMarketplaces["superpowers-extended-cc-marketplace"].autoUpdate`. If the marketplace entry is not there, check the project `<cwd>/.claude/settings.json`. Then:
    - `true` → already enabled: tell the user, write nothing, move on.
    - `false` or the key absent → not enabled; ask.
    - marketplace entry in neither file → it is not registered in settings (unusual for an installed plugin); say so and skip this feature. Do NOT invent a marketplace entry.
 
-2. **Ask** (only when not already enabled):
+3. **Ask** (only when not already enabled):
 
    ```yaml
    AskUserQuestion:
@@ -301,17 +319,11 @@ One-line intro: third-party marketplaces do NOT auto-update by default, so new `
          description: "Leave it off — stay on the current version until you run /plugin marketplace update manually. Nothing is written."
    ```
 
-3. **Yes** → set `extraKnownMarketplaces["superpowers-extended-cc-marketplace"].autoUpdate = true` in the file where that entry lives. Read-merge-write (resolve the symlink, edit the real target); never drop the entry's other keys (e.g. `source`) or any other marketplace. Re-read to confirm the value is `true`, report the absolute path written, and tell the user it takes effect at the next Claude Code startup (no in-session restart).
+4. **Yes** → set `extraKnownMarketplaces["superpowers-extended-cc-marketplace"].autoUpdate = true` in the file where Detect found that entry (the user settings file or the project file). Read-merge-write (resolve the symlink, edit the real target); never drop the entry's other keys (e.g. `source`) or any other marketplace. Re-read to confirm the value is `true`, report the absolute path written, and tell the user it takes effect at the next Claude Code startup (no in-session restart).
 
-   **Yes also registers the drift check** — auto-updated releases can add new settings keys silently, and this hook is the one channel that surfaces them. Add to the `hooks.SessionStart` array of `~/.claude/settings.json` (read-merge-write, same file-handling rules; skip if an entry referencing `check-onboard-drift` already exists):
+   There is nothing to register for the drift check: the plugin runs it at session start while auto-update is on, and it says something only when an existing config file lacks a settings key that a release added.
 
-   ```json
-   {"hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/hooks/check-onboard-drift\""}]}
-   ```
-
-   It compares the plugin's `hooks/onboard-features.json` against the config files this onboarding wrote and stays silent unless a later release adds a key to a file that exists here; then it emits one line suggesting a re-run of onboarding for just that option.
-
-4. **No** → write nothing.
+5. **No** → write nothing.
 
 ## Final step: remove the upstream double-install (optional)
 
@@ -340,4 +352,4 @@ AskUserQuestion:
 
 ## Closing
 
-Report in one short block: the chosen scope, files written (confirmed absolute paths), features skipped, and how to undo each — remove the `env.CLAUDE_CODE_ENABLE_TODO_TOOLS` key from the scope's settings file (task tools); delete the scope's `model-routing.json` (routing); remove the hook objects you added from the arrays in the scope's settings file, `<cwd>/.claude/settings.json` or `~/.claude/settings.json` (gate hooks); delete the scope's `workflow.json` or remove its `commitStrategy` key (commit strategy); set `extraKnownMarketplaces["superpowers-extended-cc-marketplace"].autoUpdate` back to `false` in settings.json (auto-update). Do not commit. Do not re-ask any question.
+Report in one short block: the chosen scope, every file written (confirmed absolute paths), features skipped, and how to undo each: remove the `env.CLAUDE_CODE_ENABLE_TODO_TOOLS` key from the scope's settings file (task tools); delete the scope's `model-routing.json` (routing); remove the hook objects you added from the arrays in the scope's settings file, `<cwd>/.claude/settings.json` or `~/.claude/settings.json` (gate hooks); set `commitStrategy` to `"per-task"` in the scope's `workflow.json` or delete that file; deleting a project file makes a user-level one apply again (commit strategy); set `extraKnownMarketplaces["superpowers-extended-cc-marketplace"].autoUpdate` back to `false` in the file where Feature 5 set it, the user settings file defined there or the project file (auto-update). Do not commit. Do not re-ask any question.

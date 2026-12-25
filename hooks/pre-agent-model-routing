@@ -20,11 +20,17 @@
 #   2. tool_name != "Agent" → allow.
 #   3. subagent_type set and != "general-purpose" → allow when a model param
 #      was passed explicitly (custom types keep their own cost profiles).
-#      With NO model param, resolve the agent definition's frontmatter
-#      `model:` from .claude/agents/<type>.md (project then user) and run the
-#      tier check against it; unresolvable or `inherit` → allow (fail-open).
+#      With NO model param, resolve the frontmatter `model:` of the agent
+#      definition named <type> under .claude/agents/ (project then user) and
+#      run the tier check against it; unresolvable or `inherit` → allow
+#      (fail-open).
+#      With "enforceEffort", the effort that counts (the call's `effort`
+#      parameter unless the type is "fork", else the definition's `effort:`)
+#      is checked first, for every dispatch serving a tiered task; and a
+#      definition pinning `effort:` but no `model:` has a passed model checked.
 #   4. Routing file absent or unparseable → allow (dormant / fail-open).
-#      Lookup: <cwd>/docs/superpowers/model-routing.json first, else
+#      Lookup: docs/superpowers/model-routing.json in the project's folders
+#      (see project-lookup) first, else
 #      $HOME/.claude/superpowers/model-routing.json (user-level default).
 #      First file found wins entirely; no merging.
 #   5. No in_progress task, or task has neither "model" nor "modelTier" → allow.
@@ -69,8 +75,8 @@ INPUT=$(cat)
 # producer's exit status so the fail-open fallbacks keep firing.
 # printf, not echo: where echo expands backslash escapes (POSIX-mode bash on
 # macOS, xpg_echo) a JSON "\n" turns into a raw newline and jq fails (#48).
-FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.tool_input.model // ""), (.tool_input.subagent_type // ""), (.cwd // ""), (.transcript_path // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
-{ IFS= read -r TOOL_NAME; IFS= read -r AGENT_MODEL; IFS= read -r AGENT_TYPE; IFS= read -r CWD; IFS= read -r TRANSCRIPT_PATH; } <<< "$FIELDS" || true
+FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.tool_input.model // ""), (.tool_input.subagent_type // ""), (.cwd // ""), (.transcript_path // ""), (.tool_input.effort // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+{ IFS= read -r TOOL_NAME; IFS= read -r AGENT_MODEL; IFS= read -r AGENT_TYPE; IFS= read -r CWD; IFS= read -r TRANSCRIPT_PATH; IFS= read -r CALL_EFFORT; } <<< "$FIELDS" || true
 
 [[ "$TOOL_NAME" != "Agent" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; echo "$ALLOW"; exit 0; }
 
@@ -80,16 +86,16 @@ FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.tool_input.model
 # dispatches are routed. The exemption hid one real drift path though: a
 # custom type with NO model param. The Agent tool contract is "param omitted →
 # the agent definition's model, else inherit the parent", so resolve the
-# frontmatter `model:` pin from .claude/agents/<type>.md (project first, then
-# user-level) and run the tier check against it. Unresolvable (no def file,
-# no model key, or `model: inherit`) → exempt, fail-open as before.
-# Resolve a single key out of an agent definition's FIRST YAML fence.
+# frontmatter `model:` pin of the definition (project first, then user-level)
+# and run the tier check against it. Unresolvable (no def file, no model key,
+# or `model: inherit`) → exempt, fail-open as before.
+# Model and effort come out of the definition's FIRST YAML fence.
 # Value normalization: strip a trailing YAML comment, then CR/space/quotes
 # (model: "sonnet" == model: sonnet # note == model: sonnet) - a decorated
 # but valid pin must not read as unknown and wrongly block. The scan is
-# bounded to the first fence pair via awk, so a stray '---' pair with a
-# model: line in the BODY cannot mint a phantom pin. CRLF-fenced defs match
-# no fence and resolve empty.
+# bounded to the first fence pair, so a stray '---' pair with a model: line
+# in the BODY cannot mint a phantom pin. CRLF-fenced defs match no fence and
+# resolve empty.
 #
 # Lookup order: project, then user level. These are the only two locations that
 # can hold an agent definition here - this plugin deliberately ships NO named
@@ -99,17 +105,47 @@ FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.tool_input.model
 # keeps them behind the opt-in instead of costing every install unconditionally.
 # A third <plugin_root>/agents/ path was tried and removed: with nothing shipped
 # there it could never resolve, so it was dead code by construction.
-resolve_agent_key() {
-    local type="$1" key="$2" def val=""
-    for def in "${CWD:-$PWD}/.claude/agents/$type.md" \
-               "$HOME/.claude/agents/$type.md"; do
-        [[ -f "$def" ]] || continue
-        val=$(awk '/^---$/{n++; next} n==1' "$def" 2>/dev/null \
-              | sed -n "s/^$key:[[:space:]]*//p" | head -1 \
-              | sed 's/[[:space:]]*#.*$//' | tr -d "\r \"'")
-        [[ -n "$val" ]] && break
-    done
-    printf '%s' "$val"
+#
+# A definition is named by its `name:`, in any subfolder of the agents folder;
+# <type>.md without a `name:` goes by its filename. The first definition found
+# supplies both keys, so a project definition borrows none from a user one.
+# shellcheck disable=SC2016 # awk program, not shell expansions
+AGENT_DEF_AWK='
+function value(s) { sub(/^[a-z]+:[ \t]*/, "", s); sub(/[ \t]*#.*$/, "", s); gsub(/[ "\047\r]/, "", s); return s }
+function flush() { if (seen && !done && (name == want || (name == "" && bare))) { print "found"; print model; print effort; done = 1 } }
+BEGIN { want = ENVIRON["AGENT_DEF_TYPE"] }
+FNR == 1 { flush(); fences = 0; name = model = effort = ""; seen = 1 }
+/^---$/ { fences++; next }
+fences != 1 { next }
+/^name:/ && name == "" { name = value($0) }
+/^model:/ && model == "" { model = value($0) }
+/^effort:/ && effort == "" { effort = value($0) }
+END { flush() }
+'
+
+# resolve_agent_def TYPE sets DEF_MODEL and DEF_EFFORT (empty when unknown).
+resolve_agent_def() {
+    local type="$1" dir agents found out
+    DEF_MODEL=""
+    DEF_EFFORT=""
+    while IFS= read -r dir; do
+        [[ -n "$dir" ]] || continue
+        agents="$dir/.claude/agents"
+        out=""
+        # The usual place first: it spares reading every definition.
+        if [[ "$type" != */* && "$type" != *\\* && -f "$agents/$type.md" ]]; then
+            out=$(AGENT_DEF_TYPE="$type" awk -v bare=1 "$AGENT_DEF_AWK" "$agents/$type.md" 2>/dev/null) || true
+        fi
+        # An unreadable .md stops awk, hiding later files: the user's own broken setup, not worth a process per file.
+        if [[ -z "$out" && -d "$agents" ]]; then
+            out=$(AGENT_DEF_TYPE="$type" find -L "$agents" -type f -name '*.md' -exec awk -v bare=0 "$AGENT_DEF_AWK" {} + 2>/dev/null) || true
+        fi
+        # find may start awk more than once: only the first block counts.
+        found=""
+        { IFS= read -r found; IFS= read -r DEF_MODEL; IFS= read -r DEF_EFFORT; } <<< "$out" || true
+        [[ "$found" == "found" ]] && break
+    done <<< "$project_dirs$HOME"
+    return 0
 }
 
 # Routing config is read BEFORE the agent-type block on purpose: whether the
@@ -120,8 +156,22 @@ resolve_agent_key() {
 
 # Locate routing file: project first, then user-level default. First found wins.
 [[ -z "$CWD" ]] && CWD="$PWD"
-ROUTING_FILE="$CWD/docs/superpowers/model-routing.json"
+# Folders that can hold project settings. Without project-lookup only the
+# user-level settings apply.
+case "$0" in
+    */*|*\\*) SCRIPT_DIR="${0%[/\\]*}" ;;
+    *) SCRIPT_DIR="." ;;
+esac
+project_dirs=""
+find_project_path() { project_path=""; return 1; }
+if [[ -r "$SCRIPT_DIR/project-lookup" ]]; then
+    # shellcheck source=/dev/null
+    . "$SCRIPT_DIR/project-lookup"
+    list_project_dirs "$CWD" "${CLAUDE_PROJECT_DIR:-}"
+fi
+ROUTING_FILE=""
 ROUTING_LABEL="docs/superpowers/model-routing.json"
+if find_project_path "$ROUTING_LABEL"; then ROUTING_FILE="$project_path"; fi
 if [[ ! -f "$ROUTING_FILE" ]]; then
     ROUTING_FILE="$HOME/.claude/superpowers/model-routing.json"
     ROUTING_LABEL="~/.claude/superpowers/model-routing.json"
@@ -151,11 +201,24 @@ ENFORCE_EFFORT=$(printf '%s\n' "$ROUTING_JSON" | jq -r '.enforceEffort // false'
 # inherit the parent", so the frontmatter model: pin is resolved and the tier
 # check runs against it. Unresolvable or `inherit` -> model check exempt,
 # fail-open as before.
+#
+# The effort that counts is the call's `effort` parameter (Claude Code 2.1.292
+# or newer), which overrides the definition; a fork ignores it.
 MODEL_EXEMPT=""
-AGENT_EFFORT=""
-if [[ -n "$AGENT_TYPE" && "$AGENT_TYPE" != "general-purpose" ]]; then
-    AGENT_EFFORT=$(resolve_agent_key "$AGENT_TYPE" "effort")
-    DEF_MODEL=$(resolve_agent_key "$AGENT_TYPE" "model")
+DEF_MODEL=""
+DEF_EFFORT=""
+CUSTOM_TYPE=""
+[[ -n "$AGENT_TYPE" && "$AGENT_TYPE" != "general-purpose" ]] && CUSTOM_TYPE=1
+# With enforcement off, a passed model is exempt whatever the definition says,
+# so there is nothing to search for.
+if [[ -n "$CUSTOM_TYPE" ]] && [[ "$ENFORCE_EFFORT" == "true" || -z "$AGENT_MODEL" ]]; then
+    resolve_agent_def "$AGENT_TYPE"
+fi
+AGENT_EFFORT="$DEF_EFFORT"
+if [[ -n "$CALL_EFFORT" && "$AGENT_TYPE" != "fork" ]]; then
+    AGENT_EFFORT="$CALL_EFFORT"
+fi
+if [[ -n "$CUSTOM_TYPE" ]]; then
     if [[ -n "$DEF_MODEL" && "$DEF_MODEL" != "inherit" ]]; then
         # The definition carries its own model - a real cost profile.
         if [[ -n "$AGENT_MODEL" ]]; then
@@ -165,7 +228,7 @@ if [[ -n "$AGENT_TYPE" && "$AGENT_TYPE" != "general-purpose" ]]; then
             AGENT_MODEL="$DEF_MODEL"
             trace "?" "resolved" "custom-agent-type type=$AGENT_TYPE model=$AGENT_MODEL effort=${AGENT_EFFORT:-none}"
         fi
-    elif [[ "$ENFORCE_EFFORT" == "true" && -n "$AGENT_MODEL" && -n "$AGENT_EFFORT" ]]; then
+    elif [[ "$ENFORCE_EFFORT" == "true" && -n "$AGENT_MODEL" && -n "$DEF_EFFORT" ]]; then
         # Definition pins an effort but no model: it has opted INTO the routing
         # system and deliberately left the model to the call. So the param is
         # the only model signal and must obey the tier - otherwise the very
@@ -188,11 +251,11 @@ if [[ -n "$AGENT_TYPE" && "$AGENT_TYPE" != "general-purpose" ]]; then
         # check below has no matching carve-out, so under enforceEffort such a
         # type IS blocked while a routed task is in_progress - it pins no
         # effort, which is exactly the hole enforcement exists to close. That
-        # is announced, not incidental: the enforced session-start notice tells
-        # the session to route through an effort-pinned type. It does bite
-        # built-ins like Explore, which cannot be pinned without shadowing
-        # them; whether they deserve a carve-out is an open decision, not
-        # something to infer from this comment.
+        # is announced, not incidental: the enforced session-start notice asks
+        # for effort on the call or an effort-pinned type. Built-ins like
+        # Explore can be given an effort on the call. A fork ignores it; whether
+        # it deserves a carve-out is an open decision, not something to infer
+        # from this comment.
         trace "?" "resolved" "routed-type-param-model type=$AGENT_TYPE model=$AGENT_MODEL effort=$AGENT_EFFORT"
     elif [[ -n "$AGENT_MODEL" ]]; then
         # Effort enforcement off: keep the historical unconditional exemption.
@@ -369,10 +432,10 @@ fi
 # independent dial: a task that pins its own model still has a tier effort to
 # obey, and the model branches below all exit early on their own terms.
 #
-# The Agent tool has no effort parameter, so the effort a dispatch will run at
-# is whatever its agent definition pins. That makes the enforceable rule
-# "route through something that pins the required effort" - which is exactly
-# what the session notice already asks for in prose.
+# The effort a dispatch will run at is the call's `effort` parameter, else what
+# its agent definition pins (a fork ignores the parameter). That makes the
+# enforceable rule "pass the required effort, or route through something that
+# pins it".
 #
 # Allowed set mirrors the model side: the union of the in-progress tiers'
 # efforts PLUS the "standard" reviewer effort, since spec and code-quality
@@ -439,18 +502,19 @@ if [[ "$ENFORCE_EFFORT" == "true" && -n "$TIERS_CSV" ]]; then
                     echo "Your Agent call resolves to effort '$AGENT_EFFORT'."
                 fi
                 echo
-                echo "The Agent tool has no effort parameter, so effort comes from the"
-                echo "agent definition named by subagent_type. Dispatch through an"
-                echo "effort-pinned agent type whose frontmatter pins the required"
-                echo "effort. Enabling enforcement via /onboard writes effort-low,"
-                echo "effort-medium and effort-high into .claude/agents/ for exactly"
-                echo "this; they pin no model, so keep passing the model parameter"
-                echo "as usual. Any agent definition of your own works too - it just"
-                echo "needs an 'effort:' key in its frontmatter."
+                echo "Pass the effort parameter on the Agent call (Claude Code 2.1.292"
+                echo "or newer): it overrides the definition, a fork ignores it. Or"
+                echo "dispatch through an effort-pinned agent type whose frontmatter"
+                echo "pins the required effort. Enabling enforcement via /onboard"
+                echo "writes effort-low, effort-medium and effort-high into"
+                echo ".claude/agents/ for exactly this; they pin no model, so keep"
+                echo "passing the model parameter as usual. Any agent definition of"
+                echo "your own works too - it just needs an 'effort:' key in its"
+                echo "frontmatter."
                 echo
                 echo "Options:"
-                echo "  1. Re-issue with subagent_type set to an effort-pinned type"
-                echo "     matching one of: ${EFFORTS_OK[*]}"
+                echo "  1. Re-issue with effort set to one of: ${EFFORTS_OK[*]}"
+                echo "     or with a matching effort-pinned type."
                 echo "  2. If this dispatch genuinely serves no in_progress task, or a"
                 echo "     tier is wrong, update that task's metadata via TaskUpdate"
                 echo "     transparently, then retry."
