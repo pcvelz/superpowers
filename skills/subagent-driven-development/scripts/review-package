@@ -44,11 +44,17 @@ fi
 
 plan=$1
 base=$2
-[ -f "$plan" ] || { echo "no such plan file: $plan" >&2; exit 2; }
 
 # Invoke via bash rather than direct exec: some extractors (Python zipfile)
 # strip Unix exec bits when unpacking marketplace packages (#2040).
 repo=$("${BASH:-bash}" "$here/sdd-repo" --with-commit)
+
+# Resolve/validate deleted plans via sdd-workspace before range guards, even
+# when an explicit OUTFILE is passed (#2630).
+dir=""
+if [ ! -f "$plan" ]; then
+  dir=$("${BASH:-bash}" "$here/sdd-workspace" "$plan")
+fi
 
 if [ "$uncommitted" = true ]; then
   base_tree=$(git -C "$repo" rev-parse --verify --quiet "${base}^{tree}" 2>/dev/null) || { echo "bad BASE: $base" >&2; exit 2; }
@@ -72,8 +78,8 @@ if [ "$uncommitted" = true ]; then
   fi
 else
   head=$3
-  git -C "$repo" rev-parse --verify --quiet "$base" >/dev/null || { echo "bad BASE: $base" >&2; exit 2; }
-  git -C "$repo" rev-parse --verify --quiet "$head" >/dev/null || { echo "bad HEAD: $head" >&2; exit 2; }
+  git -C "$repo" rev-parse --verify --quiet "${base}^{commit}" >/dev/null || { echo "bad BASE: $base" >&2; exit 2; }
+  git -C "$repo" rev-parse --verify --quiet "${head}^{commit}" >/dev/null || { echo "bad HEAD: $head" >&2; exit 2; }
 
   # Range guards (exit 3): a wrong-branch HEAD yields a range that is empty or
   # not rooted at BASE; either would silently produce a bogus review package.
@@ -83,14 +89,15 @@ else
   from=$base
   to=$head
   title="${base}..${head}"
-  commits=$(git -C "$repo" log --oneline "${base}..${head}")
 fi
 
 if [ $# -gt "$required" ]; then
   # OUTFILE is the last argument.
   out=${!#}
 else
-  dir=$("${BASH:-bash}" "$here/sdd-workspace" "$plan")
+  if [ -z "$dir" ]; then
+    dir=$("${BASH:-bash}" "$here/sdd-workspace" "$plan")
+  fi
   out="$dir/review-$(git -C "$repo" rev-parse --short "$from")..$(git -C "$repo" rev-parse --short "$to").diff"
 fi
 
@@ -98,7 +105,11 @@ fi
   echo "# Review package: ${title}"
   echo
   echo "## Commits"
-  printf '%s\n' "$commits"
+  if [ "$uncommitted" = true ]; then
+    printf '%s\n' "$commits"
+  else
+    git -C "$repo" log --format=medium "${base}..${head}"
+  fi
   echo
   echo "## Files changed"
   git -C "$repo" diff --stat "$from" "$to"

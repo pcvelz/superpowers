@@ -98,3 +98,4 @@ Before proposing changes to skill design, workflow philosophy, or architecture, 
 - One problem per PR
 - Test on Claude Code and report results in the environment table
 - Describe the problem you solved, not just what you changed
+- Maintainers cutting a release: follow `docs/releasing.md`

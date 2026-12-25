@@ -233,19 +233,19 @@ main() {
     head="$(git -C "$repo" rev-parse HEAD)"
     run "$EP_SCRIPTS/task-done" plan.md 1 "$head" -- true
     check "task-done with HEAD still at BASE records the working tree" \
-        has "$ledger" "Task 1: complete (working tree, tests: true → (no output))"
+        has "$ledger" "Task 1: complete (working tree, tests: true → exit 0 (no output), log: task-1-tests.log)"
 
     run "$SDD_SCRIPTS/worktree-snapshot"
     run "$EP_SCRIPTS/task-done" plan.md 2 "$out" -- true
     check "task-done with a snapshot as BASE records the working tree" \
-        has "$ledger" "Task 2: complete (working tree, tests: true → (no output))"
+        has "$ledger" "Task 2: complete (working tree, tests: true → exit 0 (no output), log: task-2-tests.log)"
 
     ( cd "$repo" && git "${git_id[@]}" commit -qm "task 3" )
     local head2
     head2="$(git -C "$repo" rev-parse HEAD)"
     run "$EP_SCRIPTS/task-done" plan.md 3 "$head" -- true
     check "task-done after a commit records the commit range" \
-        has "$ledger" "Task 3: complete (commits ${head:0:7}..${head2:0:7}, tests: true → (no output))"
+        has "$ledger" "Task 3: complete (commits ${head:0:7}..${head2:0:7}, tests: true → exit 0 (no output), log: task-3-tests.log)"
 
     echo
     if [[ "$FAILURES" -eq 0 ]]; then

@@ -93,5 +93,27 @@ for mode in default POSIXLY_CORRECT; do
     done <<< "$HOOKS"
 done
 
+# --- 3. Neither bash nor zsh installed --------------------------------------
+# session-start runs in plain sh. The gates need bash syntax: started in sh they
+# would end with exit code 2, and that blocks the tool call.
+if dash_bin=$(command -v dash); then
+    mkdir -p "$WORK/only-sh"
+    ln -s "$dash_bin" "$WORK/only-sh/sh"
+    while IFS=$'\t' read -r tool command; do
+        [ -n "$tool" ] || continue
+        name="${command##* }"
+        rc=0
+        out=$(printf '{"tool_name":"%s"}' "$tool" | env -i PATH="$WORK/only-sh" HOME="$WORK/home" \
+            "$dash_bin" "$REPO_ROOT/hooks/run-hook.cmd" "$name" 2>&1) || rc=$?
+        if [ "$rc" -eq 0 ] && [ -z "$out" ]; then
+            pass "$name ($tool): allows the call when only sh is installed"
+        else
+            fail "$name ($tool), only sh installed: expected a silent exit 0, got exit=$rc '$(printf '%s' "$out" | head -1)'"
+        fi
+    done <<< "$HOOKS"
+else
+    echo "  [SKIP] only sh installed: dash not found"
+fi
+
 echo "=== Summary: $FAILED failure(s) ==="
 exit "$FAILED"
