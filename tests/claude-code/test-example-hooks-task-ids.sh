@@ -123,13 +123,23 @@ same() { # $1=hook $2=payload $3=scenario $4=expected exit
     check "$1 $3 (no results, legacy 1..N)" "$4"
 }
 
+# Groups of cases run in parallel to stay well under the runner's time limit,
+# each in its own WORK dir. Output is replayed in start order.
+PIDS=()
+job() { # $@=function and arguments
+    local dir="$WORK/job${#PIDS[@]}"
+    mkdir "$dir"
+    ( WORK="$dir"; "$@"; exit "$FAILED" ) >"$dir/out" 2>&1 &
+    PIDS+=($!)
+}
+
 CLOSE='{"tool_name":"TaskUpdate","tool_input":{"taskId":"2","status":"completed"}'
-same post-task-complete-revalidate.sh "$CLOSE,\"hook_event_name\":\"PreToolUse\"}"  gate_open 2
-same post-task-complete-revalidate.sh "$CLOSE,\"hook_event_name\":\"PostToolUse\"}" gate_open 2
-same stop-revalidate-user-gates.sh '{}' gate_closed 2
-same pre-agent-task-dispatch-validate.sh '{"tool_name":"Agent","tool_input":{"model":"opus","prompt":"go"}}' dispatch 2
-same post-agent-return-validate.sh '{"tool_name":"Agent","tool_response":"Looks great!"}' abcompare 2
-same pre-task-blockedby-enforce.sh '{"tool_name":"TaskUpdate","tool_input":{"taskId":"2","status":"in_progress"}}' blockedby 2
+job same post-task-complete-revalidate.sh "$CLOSE,\"hook_event_name\":\"PreToolUse\"}"  gate_open 2
+job same post-task-complete-revalidate.sh "$CLOSE,\"hook_event_name\":\"PostToolUse\"}" gate_open 2
+job same stop-revalidate-user-gates.sh '{}' gate_closed 2
+job same pre-agent-task-dispatch-validate.sh '{"tool_name":"Agent","tool_input":{"model":"opus","prompt":"go"}}' dispatch 2
+job same post-agent-return-validate.sh '{"tool_name":"Agent","tool_response":"Looks great!"}' abcompare 2
+job same pre-task-blockedby-enforce.sh '{"tool_name":"TaskUpdate","tool_input":{"taskId":"2","status":"in_progress"}}' blockedby 2
 
 # --- async launches and deleted blockers (#60) ---
 
@@ -142,6 +152,7 @@ launch() { jq -nc --arg p "$1" '{status:"async_launched",agentId:"a1",prompt:$p}
 report() { # $1=prompt $2=report text
     jq -nc --arg p "$1" --arg t "$2" '{status:"completed",prompt:$p,content:[{type:"text",text:$t}]}'
 }
+report_cases() {
 abcompare string > "$WORK/ab.jsonl"
 agent "launch without evidence words is not a report" 0 "$(launch 'Run the perf comparison')"
 agent "launch with evidence words is not a report"    0 "$(launch 'Measure baseline vs new')"
@@ -149,6 +160,8 @@ agent "report missing axes, words only in prompt"     2 "$(report 'Measure basel
 agent "report covering both axes"                     0 "$(report 'go' 'baseline 8s, new 5s')"
 agent "block-list report covering both axes"          0 '[{"type":"text","text":"baseline 8s, new 5s"}]'
 agent "completed report with no text"                 2 '{"status":"completed","prompt":"baseline vs new","content":[]}'
+}
+job report_cases
 
 blocker() { # $1=label $2=expected exit $3=blocker status, empty = id not in transcript
     {
@@ -161,6 +174,7 @@ blocker() { # $1=label $2=expected exit $3=blocker status, empty = id not in tra
         '{"tool_name":"TaskUpdate","tool_input":{"taskId":"2","status":"in_progress"}}' "$WORK/blocker.jsonl"
     check "$1" "$2"
 }
+blocker_cases() {
 blocker "deleted blocker releases"               0 deleted
 blocker "pending blocker blocks"                 2 pending
 if [[ "$DECISION" == *"status=deleted"* && "$DECISION" != *cancelled* ]]; then
@@ -171,8 +185,12 @@ else
 fi
 blocker "in_progress blocker blocks"             2 in_progress
 blocker "blocker id not in transcript blocks"    2 ""
+}
+job blocker_cases
 
 # Only a completed (or status-less) response is a report.
+status_cases() {
+abcompare string > "$WORK/ab.jsonl"
 for status in remote_launched teammate_spawned; do
     agent "$status is not a report" 0 "{\"status\":\"$status\",\"prompt\":\"go\"}"
 done
@@ -186,6 +204,8 @@ agent "hand-back note passes"                 0 "$(report go "$note. $tail")"
 agent "flagged hand-back note passes"         0 "$(report go "$flagged")"
 agent "note plus other text is still judged"  2 "$(report go "$note. $tail Looks great!")"
 agent "report that quotes the note is judged" 2 "$(report go "I saw: $note. $tail")"
+}
+job status_cases
 
 # A TaskUpdate whose result is an error did not happen.
 failed_update() { # $1=label $2=expected exit $3=first update or empty $4=rejected update
@@ -200,6 +220,7 @@ failed_update() { # $1=label $2=expected exit $3=first update or empty $4=reject
         '{"tool_name":"TaskUpdate","tool_input":{"taskId":"2","status":"in_progress"}}' "$WORK/blocker.jsonl"
     check "$1" "$2"
 }
+update_cases() {
 LINK='{"taskId":"2","addBlockedBy":["1"]}'
 failed_update "rejected completed does not release"  2 "$LINK" '{"taskId":"1","status":"completed"}'
 failed_update "rejected deleted does not release"    2 "$LINK" '{"taskId":"1","status":"deleted"}'
@@ -227,6 +248,13 @@ else
     echo "  [FAIL] silent-close message suggests status=deleted"
     FAILED=1
 fi
+}
+job update_cases
+
+for i in "${!PIDS[@]}"; do
+    wait "${PIDS[$i]}" || FAILED=1
+    cat "$WORK/job$i/out"
+done
 
 echo ""
 if [[ "$FAILED" -ne 0 ]]; then
