@@ -281,6 +281,23 @@ assert_command_output \
     "$novanilla_home" \
     CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
     bash -c "cd '$novanilla_proj' && exec bash '$HOOK_UNDER_TEST'"
+
+# Every notice starts on its own line, never with the two characters \n as text.
+breaks_proj="$TEST_ROOT/notice-breaks/project"
+mkdir -p "$breaks_proj/docs/superpowers"
+printf '%s\n' '{"mechanical":"haiku","standard":"sonnet","frontier":"inherit"}' > "$breaks_proj/docs/superpowers/model-routing.json"
+printf '%s\n' '{"commitStrategy":"at-end","visualCompanion":"always"}' > "$breaks_proj/docs/superpowers/workflow.json"
+for notice in model-routing-active workflow-config-active visual-companion-active; do
+    assert_command_output \
+        "$notice starts after a real blank line" \
+        "nested" \
+        $'\n\n'"<$notice>" \
+        '\n<' \
+        "$(make_home "notice-breaks-$notice")" \
+        CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
+        bash -c "cd '$breaks_proj' && exec bash '$HOOK_UNDER_TEST'"
+done
+
 at_end_proj="$TEST_ROOT/at-end/project"
 mkdir -p "$at_end_proj/docs/superpowers"
 printf '%s\n' '{"commitStrategy":"at-end"}' > "$at_end_proj/docs/superpowers/workflow.json"
