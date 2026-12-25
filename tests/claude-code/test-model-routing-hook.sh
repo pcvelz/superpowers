@@ -125,6 +125,29 @@ cat > "$WORK/empty.jsonl" <<'EOF'
 {"type":"user","message":{"content":"Hello"}}
 EOF
 
+# Transcript: in_progress mechanical task, update STILL RUNNING (tool_use id,
+# no tool_result). Rule 1: this status is newer than the store.
+cat > "$WORK/tier-mechanical-inflight.jsonl" <<'EOF'
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"TaskCreate","input":{"subject":"Bulk processing","description":"**Goal:** crunch data.\n\n```json:metadata\n{\"modelTier\":\"mechanical\",\"files\":[],\"verifyCommand\":\"true\",\"acceptanceCriteria\":[]}\n```"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu1","name":"TaskUpdate","input":{"taskId":"1","status":"in_progress"}}]}}
+EOF
+
+# Transcript: same, but the update FINISHED with a normal result. The store
+# may now be the newer source.
+cat > "$WORK/tier-mechanical-resolved.jsonl" <<'EOF'
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"TaskCreate","input":{"subject":"Bulk processing","description":"**Goal:** crunch data.\n\n```json:metadata\n{\"modelTier\":\"mechanical\",\"files\":[],\"verifyCommand\":\"true\",\"acceptanceCriteria\":[]}\n```"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu1","name":"TaskUpdate","input":{"taskId":"1","status":"in_progress"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu1","content":"Updated task status"}]}}
+EOF
+
+# Transcript: same, but the update FAILED (error result): it never happened
+# and cannot count (kept not counting, as #60 made it).
+cat > "$WORK/tier-mechanical-failed.jsonl" <<'EOF'
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"TaskCreate","input":{"subject":"Bulk processing","description":"**Goal:** crunch data.\n\n```json:metadata\n{\"modelTier\":\"mechanical\",\"files\":[],\"verifyCommand\":\"true\",\"acceptanceCriteria\":[]}\n```"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu1","name":"TaskUpdate","input":{"taskId":"1","status":"in_progress"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu1","is_error":true,"content":"PreToolUse:TaskUpdate hook error: BLOCKED"}]}}
+EOF
+
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
@@ -807,8 +830,12 @@ assert "store supersedes: frontier in progress now, opus → allow" "0" "$rc"
 echo ""
 
 echo "Test 39: transcript shows mechanical in progress, store says completed, nothing else"
+# The transcript update carries a normal result: it is DONE, so the store
+# (which is newer than a settled call) wins. A result-less update would be
+# a call still running, and rule 1 makes the transcript win (Test 47).
 rm -f "$STORE/session-$SID8/3.json"
-INPUT=$(store_input opus "$WORK/tier-mechanical.jsonl" "$SIDFIELD")
+printf '%s\n' "$STORE_DONE1" > "$STORE/session-$SID8/1.json"
+INPUT=$(store_input opus "$WORK/tier-mechanical-resolved.jsonl" "$SIDFIELD")
 rc=$(run_hook "$INPUT")
 assert "store closed the only task, no in_progress anywhere → allow" "0" "$rc"
 rm -f "$STORE/session-$SID8/1.json"
@@ -861,8 +888,10 @@ echo ""
 echo "Test 45: store says the in-progress task went back to pending → allow"
 # Not just completed/cancelled/deleted: ANY store status other than
 # in_progress takes the task out (parity with pre-agent-task-dispatch-validate).
+# The transcript update has a normal result, so the store is the newer
+# source; a result-less update would still be running and win (Test 47).
 printf '%s\n' '{"id":"1","subject":"Transcript task 1","description":"x","status":"pending","blocks":[],"blockedBy":[]}' > "$STORE/session-$SID8/1.json"
-INPUT=$(store_input opus "$WORK/tier-mechanical.jsonl" "$SIDFIELD")
+INPUT=$(store_input opus "$WORK/tier-mechanical-resolved.jsonl" "$SIDFIELD")
 rc=$(run_hook "$INPUT")
 assert "store put the task back to pending, nothing in progress → allow" "0" "$rc"
 rm -f "$STORE/session-$SID8/1.json"
@@ -877,6 +906,63 @@ INPUT=$(store_input haiku "$WORK/native-metadata-tier.jsonl" "$SIDFIELD")
 rc=$(run_hook "$INPUT")
 assert "transcript native tier=standard survives, haiku → block" "2" "$rc"
 assert_stderr_contains "names resolved model sonnet" "model 'sonnet'"
+rm -f "$STORE/session-$SID8/1.json"
+echo ""
+
+echo "Test 47: update still running (no tool_result) beats the store"
+# Claude Code runs the calls of one message in parallel: at hook time the
+# store can be OLDER than the transcript. The in-flight in_progress update
+# is newer than the store's stale pending.
+printf '%s\n' '{"id":"1","subject":"Transcript task 1","description":"x","status":"pending","blocks":[],"blockedBy":[]}' > "$STORE/session-$SID8/1.json"
+INPUT=$(store_input opus "$WORK/tier-mechanical-inflight.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT")
+assert "in-flight in_progress update counts, opus → block" "2" "$rc"
+INPUT=$(store_input haiku "$WORK/tier-mechanical-inflight.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT")
+assert "in-flight in_progress update counts, haiku → allow" "0" "$rc"
+rm -f "$STORE/session-$SID8/1.json"
+echo ""
+
+echo "Test 48: update with a normal result: the store wins (as before)"
+printf '%s\n' '{"id":"1","subject":"Transcript task 1","description":"x","status":"completed","blocks":[],"blockedBy":[]}' > "$STORE/session-$SID8/1.json"
+INPUT=$(store_input opus "$WORK/tier-mechanical-resolved.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT")
+assert "settled update, store says completed → allow" "0" "$rc"
+rm -f "$STORE/session-$SID8/1.json"
+echo ""
+
+echo "Test 49: update with an error result never counted: the store wins"
+printf '%s\n' '{"id":"1","subject":"Transcript task 1","description":"x","status":"completed","blocks":[],"blockedBy":[]}' > "$STORE/session-$SID8/1.json"
+INPUT=$(store_input opus "$WORK/tier-mechanical-failed.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT")
+assert "failed update does not count, store says completed → allow" "0" "$rc"
+rm -f "$STORE/session-$SID8/1.json"
+echo ""
+
+echo "Test 50: a later settled update ends the in-flight state"
+# A call killed mid-flight leaves a result-less update in the transcript for
+# good. A LATER update of the same task with a normal result ends that — even
+# when it carries the same status (the stale in-flight entry would otherwise
+# keep the store out forever).
+cat > "$WORK/killed-then-settled.jsonl" <<'EOF'
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"TaskCreate","input":{"subject":"Bulk processing","description":"**Goal:** crunch data.\n\n```json:metadata\n{\"modelTier\":\"mechanical\",\"files\":[],\"verifyCommand\":\"true\",\"acceptanceCriteria\":[]}\n```"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu1","name":"TaskUpdate","input":{"taskId":"1","status":"in_progress"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu2","name":"TaskUpdate","input":{"taskId":"1","status":"completed"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu2","content":"Updated task status"}]}}
+EOF
+cat > "$WORK/killed-then-same-status.jsonl" <<'EOF'
+{"type":"assistant","message":{"content":[{"type":"tool_use","name":"TaskCreate","input":{"subject":"Bulk processing","description":"**Goal:** crunch data.\n\n```json:metadata\n{\"modelTier\":\"mechanical\",\"files\":[],\"verifyCommand\":\"true\",\"acceptanceCriteria\":[]}\n```"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu1","name":"TaskUpdate","input":{"taskId":"1","status":"in_progress"}}]}}
+{"type":"assistant","message":{"content":[{"type":"tool_use","id":"tu2","name":"TaskUpdate","input":{"taskId":"1","status":"in_progress"}}]}}
+{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"tu2","content":"Updated task status"}]}}
+EOF
+printf '%s\n' '{"id":"1","subject":"Transcript task 1","description":"x","status":"completed","blocks":[],"blockedBy":[]}' > "$STORE/session-$SID8/1.json"
+INPUT=$(store_input opus "$WORK/killed-then-settled.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT")
+assert "settled later update ends in-flight, store completed → allow" "0" "$rc"
+INPUT=$(store_input opus "$WORK/killed-then-same-status.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT")
+assert "settled later update ends in-flight even with same status → allow" "0" "$rc"
 rm -f "$STORE/session-$SID8/1.json"
 echo ""
 

@@ -322,7 +322,10 @@ fi
 # skips json.loads. This keeps the scan linear-in-bytes, avoids loading hundreds
 # of MB into memory, and — unlike text-mode readlines() — means one invalid-UTF-8
 # byte poisons only its own line instead of disabling the gate for the session.
-# Output: four lines — task_id, has_pin, subject, comma-joined tiers.
+# tool_result lines matter ONLY for TaskUpdate calls (result presence decides
+# what is still running), so they are parsed only while one of those call ids
+# is pending — a plain substring test on the raw line, and the set stays tiny
+# because results follow their call within a few lines.
 PY_SCAN='
 import json, glob, os, re, sys
 path = sys.argv[1]
@@ -342,11 +345,32 @@ try:
 except Exception:
     print("?\nfalse\n\n"); sys.exit(0)
 
+# Precedence per task id, because the two sources race (see the store merge
+# below): Claude Code runs the calls of one message in parallel, so at hook
+# time the store can be OLDER than the transcript (a call still running) as
+# easily as the transcript is older than the store (written late).
+#   1. A transcript TaskUpdate with a status whose tool_result has not
+#      arrived yet is still running — its status counts, above the store.
+#      The last one counts when there are more.
+#   2. Otherwise the store file, when there is one.
+#   3. Otherwise the transcript, as before.
+# A TaskUpdate whose result is an error never counted (#60) and still does
+# not; a failed call is not "running", so the store stays in charge.
+updates = []       # (tool_use_id, tid, status) in transcript order
+has_result = set() # TaskUpdate tool_use ids whose result arrived
+failed = set()     # TaskUpdate tool_use ids with an error result: never happened
+pending = set()    # TaskUpdate tool_use ids still waiting for their result
 with f:
     for line in f:
         if (b"TaskCreate" not in line and b"TaskUpdate" not in line
                 and b"created successfully" not in line):
-            continue
+            hit = False
+            for uid in pending:
+                if uid and uid.encode() in line:
+                    hit = True
+                    break
+            if not hit:
+                continue
         try:
             e = json.loads(line)
         except Exception:
@@ -371,20 +395,43 @@ with f:
                 if isinstance(inp.get("metadata"), dict):
                     upd_meta[tid] = inp["metadata"]
                 status = inp.get("status")
-                if status == "in_progress":
-                    if tid in inprogress:
-                        inprogress.remove(tid)
-                    inprogress.append(tid)
-                elif status in ("completed", "cancelled", "deleted"):
-                    if tid in inprogress:
-                        inprogress.remove(tid)
+                if status:
+                    updates.append((c.get("id"), tid, status))
+                    pending.add(c.get("id"))
             elif t == "tool_result":
+                uid = c.get("tool_use_id")
+                if uid in pending:
+                    has_result.add(uid)
+                    if c.get("is_error"):
+                        failed.add(uid)
+                    pending.discard(uid)
                 content = c.get("content")
                 if isinstance(content, list):
                     content = " ".join(b.get("text", "") for b in content if isinstance(b, dict))
                 m = CREATE_RE.search(content if isinstance(content, str) else "")
                 if m:
                     real_id[c.get("tool_use_id")] = m.group(1)
+
+# Apply status updates in transcript order; error-resulted ones never
+# happened. Track in-flight ones (no result at all): still running, so
+# their status is newer than the store. A later update of the same task
+# WITH a result ends the in-flight state (e.g. a call killed mid-flight
+# left a result-less update behind; the next settled update settles it).
+inflight = {}
+for uid, tid, status in updates:
+    if uid in failed:
+        continue
+    if status == "in_progress":
+        if tid in inprogress:
+            inprogress.remove(tid)
+        inprogress.append(tid)
+    elif status in ("completed", "cancelled", "deleted"):
+        if tid in inprogress:
+            inprogress.remove(tid)
+    if uid not in has_result:
+        inflight[tid] = status
+    else:
+        inflight.pop(tid, None)
 
 # Key tasks by native id when results are present, else by 1..N creation order.
 if real_id:
@@ -423,6 +470,8 @@ def mtime(fp):
 
 added = []
 for tid, (tk, fp) in store.items():
+    if tid in inflight:
+        continue  # a call still running is newer than the store
     t = tasks.setdefault(tid, {"subject": "", "description": "", "metadata": None})
     t["subject"] = tk.get("subject", "") or ""
     t["description"] = tk.get("description", "") or ""

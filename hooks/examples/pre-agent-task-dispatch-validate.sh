@@ -90,17 +90,38 @@ except Exception:
     print(json.dumps({}))
     sys.exit(0)
 
-# Native ids come from the "Task #N created successfully" result: a TaskCreate
-# that a hook blocked has none and created no task. With no such result at all
-# (synthetic fixtures), ids are 1..N in creation order.
+# ids of TaskUpdate calls are added to `pending` as their calls are seen;
+# only their results matter — result presence decides what is still running —
+# so tool_result lines are parsed only while one of these ids is pending: a
+# plain substring test per line, and the set stays tiny because results
+# follow their call within a few lines.
+pending = set()
 create_uses, real_id = set(), {}
+has_result = set()  # TaskUpdate tool_use ids whose result arrived
+failed = set()      # TaskUpdate tool_use ids with an error result: never happened
 for line in lines:
-    if "TaskCreate" not in line and "created successfully" not in line:
-        continue
+    if ("TaskCreate" not in line and "TaskUpdate" not in line
+            and "created successfully" not in line):
+        hit = False
+        for uid in pending:
+            if uid and uid in line:
+                hit = True
+                break
+        if not hit:
+            continue
     try:
         for c in json.loads(line)["message"]["content"]:
             if not isinstance(c, dict):
                 continue
+            if c.get("type") == "tool_use" and c.get("name") == "TaskUpdate":
+                pending.add(c.get("id"))
+            if c.get("type") == "tool_result":
+                uid = c.get("tool_use_id")
+                if uid in pending:
+                    has_result.add(uid)
+                    if c.get("is_error"):
+                        failed.add(uid)
+                    pending.discard(uid)
             if c.get("type") == "tool_use" and c.get("name") == "TaskCreate":
                 create_uses.add(c.get("id"))
             elif (c.get("type") == "tool_result" and not c.get("is_error")
@@ -114,7 +135,11 @@ for line in lines:
     except Exception:
         continue
 
+status_updates = []  # (tool_use_id, tid, status) in transcript order
 for line in lines:
+    # Only TaskCreate/TaskUpdate tool_use entries can change anything here.
+    if "TaskCreate" not in line and "TaskUpdate" not in line:
+        continue
     try:
         e = json.loads(line)
     except Exception:
@@ -135,7 +160,7 @@ for line in lines:
                 "description": inp.get("description", "") or "",
             }
             next_id += 1
-        elif name == "TaskUpdate":
+        elif name == "TaskUpdate" and c.get("id") not in failed:
             tid = str(inp.get("taskId", ""))
             if not tid:
                 continue
@@ -144,24 +169,42 @@ for line in lines:
             if inp.get("description"):
                 tasks[tid]["description"] = inp["description"]
             status = inp.get("status")
-            if status == "in_progress":
-                current_inprogress = tid
-            elif status in ("completed", "cancelled", "deleted") and current_inprogress == tid:
-                current_inprogress = None
+            if status:
+                status_updates.append((c.get("id"), tid, status))
             try:
                 if int(tid) >= next_id:
                     next_id = int(tid) + 1
             except (ValueError, TypeError):
                 pass
 
+# Apply status updates in transcript order; error-resulted ones never
+# happened. Track in-flight ones (no result at all): still running, so
+# their status is newer than the store (see the store merge below). A later
+# update of the same task WITH a result ends the in-flight state — a call
+# killed mid-flight leaves a result-less update behind, and the next settled
+# update settles it.
+inflight = {}
+for uid, tid, status in status_updates:
+    if status == "in_progress":
+        current_inprogress = tid
+    elif status in ("completed", "cancelled", "deleted") and current_inprogress == tid:
+        current_inprogress = None
+    if uid not in has_result:
+        inflight[tid] = status
+    else:
+        inflight.pop(tid, None)
+
 out = {"task_id": current_inprogress, "subject": "",
        "subagentType": None, "model": None, "dispatchBrief": None}
 
 # Merge the task store: a file is the truth for its task id (status, subject,
 # description); a broken file (unreadable, not an object, no "id") is skipped —
-# a broken store must never raise. When the store says the transcript task
-# that was in progress moved on (or there is none), the in-progress store task
-# with the newest file modification time takes over.
+# a broken store must never raise. Precedence races: a transcript TaskUpdate
+# whose tool_result has not arrived yet is still running and its status counts
+# above the store; an error-resulted update never counted (#60). Otherwise,
+# when the store says the transcript task that was in progress moved on (or
+# there is none), the in-progress store task with the newest file modification
+# time takes over.
 store = {}
 for d in sys.argv[2:]:
     if not d or not os.path.isdir(d):
@@ -175,7 +218,8 @@ for d in sys.argv[2:]:
             store[str(tk["id"])] = (tk, fp)
 
 if store:
-    if current_inprogress and current_inprogress in store \
+    if current_inprogress and current_inprogress not in inflight \
+            and current_inprogress in store \
             and store[current_inprogress][0].get("status") != "in_progress":
         current_inprogress = None
     if not current_inprogress:
@@ -185,10 +229,12 @@ if store:
             except OSError:
                 return 0.0
         cands = [it for it in store.items()
-                 if it[1][0].get("status") == "in_progress"]
+                 if it[0] not in inflight
+                 and it[1][0].get("status") == "in_progress"]
         if cands:
             current_inprogress = max(cands, key=mtime)[0]
-    if current_inprogress and current_inprogress in store:
+    if current_inprogress and current_inprogress in store \
+            and current_inprogress not in inflight:
         tk = store[current_inprogress][0]
         t = tasks.setdefault(current_inprogress, {"subject": "", "description": ""})
         t["subject"] = tk.get("subject", "") or ""

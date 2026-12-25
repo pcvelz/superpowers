@@ -12,6 +12,8 @@ FAILED=0
 # shellcheck disable=SC2064
 trap "rm -rf '$WORK'" EXIT
 export SUPERPOWERS_USERGATE_TRACE_LOG="$WORK/trace.log"
+# Block-retry loop stays off unless a case opts in, so the suites stay fast.
+export SUPERPOWERS_BLOCKEDBY_RETRIES=0
 
 echo "=== Test: example hooks task ids ==="
 echo ""
@@ -85,11 +87,13 @@ blockedby() {
 
 # Runs a hook; sets DECISION to "<exit> <stderr>". HOME is isolated so a real
 # ~/.claude/tasks on the machine cannot leak into the task-store reading.
-decide() { # $1=hook file $2=payload JSON without transcript_path $3=transcript
-    local rc
+# Trailing NAME=VAL arguments are passed through to the hook's environment.
+decide() { # $1=hook file $2=payload JSON without transcript_path $3=transcript [env...]
+    local rc hook="$1" payload="$2" trans="$3"
+    shift 3
     mkdir -p "$WORK/home"
-    jq -c --arg p "$3" '. + {transcript_path:$p}' <<<"$2" \
-        | env HOME="$WORK/home" bash "$HOOKS/$1" >/dev/null 2>"$WORK/stderr"
+    jq -c --arg p "$trans" '. + {transcript_path:$p}' <<<"$payload" \
+        | env HOME="$WORK/home" "$@" bash "$HOOKS/$hook" >/dev/null 2>"$WORK/stderr"
     rc=$?
     DECISION="$rc $(cat "$WORK/stderr")"
 }
@@ -274,8 +278,10 @@ EOF
     check "store task, haiku matches pin → allow" 0
 
     # Case 3: transcript's pinned task completed in the store, another store
-    # task (newest) is in progress with a different pin.
-    dispatch string > "$WORK/store3.jsonl"
+    # task (newest) is in progress with a different pin. The transcript
+    # update has a normal result, so the store is the newer source; a
+    # result-less update would still be running and beat the store.
+    { dispatch string; result u1 "Updated task" string; } > "$WORK/store3.jsonl"
     cat > "$dir/2.json" <<'EOF'
 {"id":"2","subject":"Task 2: measure","description":"x","status":"completed","blocks":[],"blockedBy":[]}
 EOF
@@ -354,9 +360,12 @@ store_blockedby_cases() {
     export SUPERPOWERS_TASKS_DIR="$WORK/tasks"
     PAYLOAD='{"tool_name":"TaskUpdate","tool_input":{"taskId":"2","status":"in_progress"},"session_id":"deadbeef12345678"}'
 
-    # Transcript: task 1 in progress, task 2 blocked by 1.
+    # Transcript: task 1 in progress, task 2 blocked by 1. The updates carry
+    # normal results (settled calls); result-less updates would be calls
+    # still running and would beat the store (see inflight_blockedby_cases).
     { task string 1 "Task 1: spike" "x"; task string 2 "Task 2: build" "y";
-      update u1 '{"taskId":"2","addBlockedBy":["1"]}'; update u2 '{"taskId":"1","status":"in_progress"}'; } > "$WORK/bb.jsonl"
+      update u1 '{"taskId":"2","addBlockedBy":["1"]}'; result u1 "Updated task" string;
+      update u2 '{"taskId":"1","status":"in_progress"}'; result u2 "Updated task" string; } > "$WORK/bb.jsonl"
 
     decide pre-task-blockedby-enforce.sh "$PAYLOAD" "$WORK/bb.jsonl"
     check "case 3: no store → transcript rules, pending blocker blocks" 2
@@ -384,6 +393,169 @@ store_blockedby_cases() {
     check "case 4: store-only blockedBy, blocker pending → block" 2
 }
 job store_blockedby_cases
+
+# --- in-flight updates: a call still running (no tool_result yet) is newer
+# than the store, which can be older than the transcript at hook time ---
+
+inflight_dispatch_cases() {
+    local sid="deadbeef12345678"
+    local dir="$WORK/tasks/session-deadbeef"
+    mkdir -p "$dir"
+    export SUPERPOWERS_TASKS_DIR="$WORK/tasks"
+    OPUS='{"tool_name":"Agent","tool_input":{"model":"opus","prompt":"go"},"session_id":"deadbeef12345678"}'
+    DONE2='{"id":"2","subject":"Task 2: measure","description":"x","status":"completed","blocks":[],"blockedBy":[]}'
+
+    # 1. The update that put task 2 in progress is still running (no result);
+    #    the store's stale "completed" must not override it.
+    dispatch string > "$WORK/d1.jsonl"
+    printf '%s\n' "$DONE2" > "$dir/2.json"
+    decide pre-agent-task-dispatch-validate.sh "$OPUS" "$WORK/d1.jsonl"
+    check "in-flight in_progress beats stale store completed → block" 2
+    rm -f "$dir/2.json"
+
+    # 2. Settled update (normal result): the store wins, as before.
+    { dispatch string; result u1 "Updated task" string; } > "$WORK/d2.jsonl"
+    printf '%s\n' "$DONE2" > "$dir/2.json"
+    decide pre-agent-task-dispatch-validate.sh "$OPUS" "$WORK/d2.jsonl"
+    check "settled update, store completed → allow" 0
+    rm -f "$dir/2.json"
+
+    # 3. Error result: the update never happened, the store wins.
+    { dispatch string; result u1 "hook error: BLOCKED" string true; } > "$WORK/d3.jsonl"
+    printf '%s\n' "$DONE2" > "$dir/2.json"
+    decide pre-agent-task-dispatch-validate.sh "$OPUS" "$WORK/d3.jsonl"
+    check "failed update does not count, store completed → allow" 0
+    rm -f "$dir/2.json"
+
+    # 4. A call killed mid-flight leaves a result-less update for good; a
+    #    later settled update of the same task ends the in-flight state —
+    #    also when it carries the same status.
+    { dispatch string; update u2 '{"taskId":"2","status":"completed"}';
+      result u2 "Updated task" string; } > "$WORK/d4.jsonl"
+    printf '%s\n' "$DONE2" > "$dir/2.json"
+    decide pre-agent-task-dispatch-validate.sh "$OPUS" "$WORK/d4.jsonl"
+    check "settled later update ends in-flight, store wins → allow" 0
+    { dispatch string; update u2 '{"taskId":"2","status":"in_progress"}';
+      result u2 "Updated task" string; } > "$WORK/d5.jsonl"
+    printf '%s\n' "$DONE2" > "$dir/2.json"
+    decide pre-agent-task-dispatch-validate.sh "$OPUS" "$WORK/d5.jsonl"
+    check "settled later update ends in-flight even with same status → allow" 0
+    rm -f "$dir/2.json"
+}
+job inflight_dispatch_cases
+
+inflight_blockedby_cases() {
+    local sid="deadbeef12345678"
+    local dir="$WORK/tasks/session-deadbeef"
+    mkdir -p "$dir"
+    export SUPERPOWERS_TASKS_DIR="$WORK/tasks"
+    PAYLOAD='{"tool_name":"TaskUpdate","tool_input":{"taskId":"2","status":"in_progress"},"session_id":"deadbeef12345678"}'
+    OPEN1='{"id":"1","subject":"Task 1: spike","status":"in_progress","blocks":[],"blockedBy":[]}'
+    DONE1='{"id":"1","subject":"Task 1: spike","status":"completed","blocks":[],"blockedBy":[]}'
+
+    # 1. The real case: the blocker's close is still running (no result), the
+    #    store is older and says in progress. The transcript wins → allowed.
+    { task string 1 "Task 1: spike" "x"; task string 2 "Task 2: build" "y";
+      update u0 '{"taskId":"2","addBlockedBy":["1"]}'; result u0 "Updated task" string;
+      update u1 '{"taskId":"1","status":"completed"}';
+      update u2 '{"taskId":"2","status":"in_progress"}'; } > "$WORK/ib1.jsonl"
+    printf '%s\n' "$OPEN1" > "$dir/1.json"
+    decide pre-task-blockedby-enforce.sh "$PAYLOAD" "$WORK/ib1.jsonl"
+    check "case 1: blocker close still running beats old store → allow" 0
+    rm -f "$dir/1.json"
+
+    # 2. Settled close (normal result): the store wins → block.
+    { task string 1 "Task 1: spike" "x"; task string 2 "Task 2: build" "y";
+      update u0 '{"taskId":"2","addBlockedBy":["1"]}'; result u0 "Updated task" string;
+      update u1 '{"taskId":"1","status":"completed"}'; result u1 "Updated task" string;
+      update u2 '{"taskId":"2","status":"in_progress"}'; } > "$WORK/ib2.jsonl"
+    printf '%s\n' "$OPEN1" > "$dir/1.json"
+    decide pre-task-blockedby-enforce.sh "$PAYLOAD" "$WORK/ib2.jsonl" SUPERPOWERS_BLOCKEDBY_RETRIES=0
+    check "case 2: settled close, store says in progress → block" 2
+    rm -f "$dir/1.json"
+
+    # 3. Error result on the close: it never counted, the store wins → block.
+    { task string 1 "Task 1: spike" "x"; task string 2 "Task 2: build" "y";
+      update u0 '{"taskId":"2","addBlockedBy":["1"]}'; result u0 "Updated task" string;
+      update u1 '{"taskId":"1","status":"completed"}'; result u1 "hook error: BLOCKED" string true;
+      update u2 '{"taskId":"2","status":"in_progress"}'; } > "$WORK/ib3.jsonl"
+    printf '%s\n' "$OPEN1" > "$dir/1.json"
+    decide pre-task-blockedby-enforce.sh "$PAYLOAD" "$WORK/ib3.jsonl" SUPERPOWERS_BLOCKEDBY_RETRIES=0
+    check "case 3: failed close does not count, store wins → block" 2
+    rm -f "$dir/1.json"
+
+    # 4. Neither source knows the close yet; the store file catches up while
+    #    the hook waits → allowed.
+    { task string 1 "Task 1: spike" "x"; task string 2 "Task 2: build" "y";
+      update u0 '{"taskId":"2","addBlockedBy":["1"]}'; result u0 "Updated task" string;
+      update u1 '{"taskId":"1","status":"in_progress"}'; result u1 "Updated task" string;
+      update u2 '{"taskId":"2","status":"in_progress"}'; } > "$WORK/ib4.jsonl"
+    printf '%s\n' "$OPEN1" > "$dir/1.json"
+    : > "$WORK/c4.trace"
+    # Writer waits until the hook's first scan is visible, then completes the
+    # blocker: deterministic regardless of how slow the first scan is.
+    ( for _ in $(seq 1 300); do
+          grep -q "scanned" "$WORK/c4.trace" 2>/dev/null && break
+          sleep 0.1
+      done
+      sleep 0.2
+      printf '%s\n' "$DONE1" > "$dir/1.json" ) &
+    decide pre-task-blockedby-enforce.sh "$PAYLOAD" "$WORK/ib4.jsonl" \
+        SUPERPOWERS_BLOCKEDBY_RETRIES=3 SUPERPOWERS_USERGATE_TRACE_LOG="$WORK/c4.trace"
+    wait
+    check "case 4: store catches up during the wait → allow" 0
+    scans=$(grep -c "scanned" "$WORK/c4.trace")
+    if [[ "$scans" -ge 2 ]]; then
+        echo "  [PASS] hook waited and re-read (scans=$scans)"
+    else
+        echo "  [FAIL] case 4: no retry happened (scans=$scans)"; FAILED=1
+    fi
+    rm -f "$dir/1.json"
+
+    # 5. The blocker really stays open: refused after exactly 3 retries
+    #    (3 x 0.5 s = 1.5 s of waiting, within the 3 s budget), never more.
+    printf '%s\n' "$OPEN1" > "$dir/1.json"
+    : > "$WORK/c5.trace"
+    local start=$SECONDS
+    decide pre-task-blockedby-enforce.sh "$PAYLOAD" "$WORK/ib4.jsonl" \
+        SUPERPOWERS_BLOCKEDBY_RETRIES=3 SUPERPOWERS_USERGATE_TRACE_LOG="$WORK/c5.trace"
+    check "case 5: blocker stays open → block" 2
+    scans=$(grep -c "scanned" "$WORK/c5.trace")
+    if [[ "$scans" -eq 4 ]]; then
+        echo "  [PASS] exactly 3 retries then refused (scans=$scans, waits 1.5s ≤ 3s)"
+    else
+        echo "  [FAIL] case 5: scans=$scans, want 4 (1 + 3 retries)"; FAILED=1
+    fi
+    if [[ $((SECONDS - start)) -le 10 ]]; then
+        echo "  [PASS] no hang ($((SECONDS - start))s)"
+    else
+        echo "  [FAIL] case 5 took $((SECONDS - start))s"; FAILED=1
+    fi
+    rm -f "$dir/1.json"
+
+    # 6. A call killed mid-flight leaves a result-less update for good; a
+    #    later settled update of the blocker ends the in-flight state, so
+    #    the store (completed) applies and task 2 may start — also when the
+    #    later update carries the same status.
+    { task string 1 "Task 1: spike" "x"; task string 2 "Task 2: build" "y";
+      update u0 '{"taskId":"2","addBlockedBy":["1"]}'; result u0 "Updated task" string;
+      update u1 '{"taskId":"1","status":"in_progress"}';
+      update u2 '{"taskId":"1","status":"completed"}'; result u2 "Updated task" string;
+      update u3 '{"taskId":"2","status":"in_progress"}'; } > "$WORK/ib6.jsonl"
+    printf '%s\n' "$DONE1" > "$dir/1.json"
+    decide pre-task-blockedby-enforce.sh "$PAYLOAD" "$WORK/ib6.jsonl"
+    check "case 6: settled later update ends in-flight, store wins → allow" 0
+    { task string 1 "Task 1: spike" "x"; task string 2 "Task 2: build" "y";
+      update u0 '{"taskId":"2","addBlockedBy":["1"]}'; result u0 "Updated task" string;
+      update u1 '{"taskId":"1","status":"in_progress"}';
+      update u2 '{"taskId":"1","status":"in_progress"}'; result u2 "Updated task" string;
+      update u3 '{"taskId":"2","status":"in_progress"}'; } > "$WORK/ib7.jsonl"
+    printf '%s\n' "$DONE1" > "$dir/1.json"
+    decide pre-task-blockedby-enforce.sh "$PAYLOAD" "$WORK/ib7.jsonl"
+    check "case 6b: settled later update ends in-flight even with same status → allow" 0
+    rm -f "$dir/1.json"
+}
+job inflight_blockedby_cases
 
 for i in "${!PIDS[@]}"; do
     wait "${PIDS[$i]}" || FAILED=1

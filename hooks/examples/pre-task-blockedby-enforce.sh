@@ -114,21 +114,38 @@ except Exception:
     print(json.dumps({"target": target, "missing": []}))
     sys.exit(0)
 
-# Native ids come from the "Task #N created successfully" result: a TaskCreate
-# that a hook blocked has none and created no task. With no such result at all
-# (synthetic fixtures), ids are 1..N in creation order.
+# ids of TaskUpdate calls are added to `pending` as their calls are seen;
+# only their results matter — result presence decides what is still running —
+# so tool_result lines are parsed only while one of these ids is pending: a
+# plain substring test per line, and the set stays tiny because results
+# follow their call within a few lines.
+pending = set()
 create_uses, real_id = set(), {}
-failed = set()  # tool_use ids with an error result: those calls did not happen
+has_result = set()  # TaskUpdate tool_use ids whose result arrived
+failed = set()      # tool_use ids with an error result: those calls did not happen
 for line in lines:
-    if ("TaskCreate" not in line and "created successfully" not in line
-            and "is_error" not in line):
-        continue
+    if ("TaskCreate" not in line and "TaskUpdate" not in line
+            and "created successfully" not in line):
+        hit = False
+        for uid in pending:
+            if uid and uid in line:
+                hit = True
+                break
+        if not hit:
+            continue
     try:
         for c in json.loads(line)["message"]["content"]:
             if not isinstance(c, dict):
                 continue
-            if c.get("type") == "tool_result" and c.get("is_error"):
-                failed.add(c.get("tool_use_id"))
+            if c.get("type") == "tool_use" and c.get("name") == "TaskUpdate":
+                pending.add(c.get("id"))
+            if c.get("type") == "tool_result":
+                uid = c.get("tool_use_id")
+                if uid in pending:
+                    has_result.add(uid)
+                    if c.get("is_error"):
+                        failed.add(uid)
+                    pending.discard(uid)
             if c.get("type") == "tool_use" and c.get("name") == "TaskCreate":
                 create_uses.add(c.get("id"))
             elif (c.get("type") == "tool_result" and not c.get("is_error")
@@ -142,7 +159,11 @@ for line in lines:
     except Exception:
         continue
 
+status_updates = []  # (tool_use_id, tid, status) in transcript order
 for line in lines:
+    # Only TaskCreate/TaskUpdate tool_use entries can change anything here.
+    if "TaskCreate" not in line and "TaskUpdate" not in line:
+        continue
     try:
         e = json.loads(line)
     except Exception:
@@ -168,7 +189,7 @@ for line in lines:
                 continue
             t = get(tid)
             if inp.get("status"):
-                t["status"] = inp.get("status")
+                status_updates.append((c.get("id"), tid, inp["status"]))
             add_bb = inp.get("addBlockedBy") or []
             for b in add_bb:
                 t["blockedBy"].add(str(b))
@@ -181,12 +202,36 @@ for line in lines:
             except (ValueError, TypeError):
                 pass
 
+# Apply status updates in transcript order; error-resulted ones never
+# happened. Track in-flight ones (no result at all): still running, so
+# their status is newer than the store (see the store merge below). The
+# call this hook is checking is itself in the transcript without a result;
+# it says nothing about its own blockers, so it is left out of `inflight`.
+inflight = {}
+for uid, tid, status in status_updates:
+    if tid != target:
+        t = get(tid)
+        t["status"] = status
+    if uid not in has_result:
+        inflight[tid] = status
+    else:
+        # A later settled update of the same task ends the in-flight state:
+        # a call killed mid-flight leaves a result-less update behind, and
+        # the next settled update settles it.
+        inflight.pop(tid, None)
+inflight.pop(target, None)
+
 # Merge the task store (folders handed in as argv[3:], session-<sid8> then
-# the full id; either may not exist): a store file is the truth for its
-# task id — status and blockedBy — so a blocker closed in the same message
-# as this call still counts as closed. Tasks without a file keep the
-# transcript; a broken file (unreadable, not an object, no "id") is skipped
-# — a broken store must never raise.
+# the full id; either may not exist). Precedence per task id, because the
+# two sources race: Claude Code runs the calls of one message in parallel,
+# so at hook time the store can be OLDER than the transcript (a blocker
+# close still running) as easily as the transcript is older than the store
+# (written late). A transcript status update whose tool_result has not
+# arrived yet is still running and counts above the store; otherwise the
+# store file is the truth for status and blockedBy, so a blocker closed in
+# the same message as this call still counts as closed. Tasks without a
+# file keep the transcript; a broken file (unreadable, not an object, no
+# "id") is skipped — a broken store must never raise.
 store = {}
 for d in sys.argv[3:]:
     if not d or not os.path.isdir(d):
@@ -201,6 +246,8 @@ for d in sys.argv[3:]:
         store[str(tk["id"])] = tk
 
 for tid, tk in store.items():
+    if tid in inflight:
+        continue  # a call still running is newer than the store
     t = get(tid)
     if "status" in tk:
         t["status"] = tk["status"]
@@ -229,12 +276,27 @@ print(json.dumps({
 }))
 '
 
-RESULT=$({ python3 -c "$PY_SCAN" "$TRANSCRIPT_PATH" "$TASK_ID" "$TASKS_DIR" "$TASKS_DIR_FULL" 2>/dev/null || echo "{}"; } | tr -d '\r')
-MISSING_COUNT=$(echo "$RESULT" | jq -r '.missing | length // 0' 2>/dev/null | tr -d '\r')
-ALL_BLOCKERS=$(echo "$RESULT" | jq -r '.all_blockers // [] | join(",")' 2>/dev/null | tr -d '\r')
-TARGET_SUBJECT=$(echo "$RESULT" | jq -r '.target_subject // "?"' 2>/dev/null | tr -d '\r')
+# The sources race: a blocker closed by a call still running (or by a call
+# whose result the late transcript does not show yet) may reach neither the
+# store nor the transcript at first read. Only on the path that is about to
+# refuse, read both once more after a short wait, and allow as soon as no
+# blocker is left. A task that may start pays nothing for this. Adjustable
+# for tests via SUPERPOWERS_BLOCKEDBY_RETRIES (default 3).
+RETRIES="${SUPERPOWERS_BLOCKEDBY_RETRIES:-3}"
+attempt=0
+while :; do
+    RESULT=$({ python3 -c "$PY_SCAN" "$TRANSCRIPT_PATH" "$TASK_ID" "$TASKS_DIR" "$TASKS_DIR_FULL" 2>/dev/null || echo "{}"; } | tr -d '\r')
+    MISSING_COUNT=$(echo "$RESULT" | jq -r '.missing | length // 0' 2>/dev/null | tr -d '\r')
+    ALL_BLOCKERS=$(echo "$RESULT" | jq -r '.all_blockers // [] | join(",")' 2>/dev/null | tr -d '\r')
+    TARGET_SUBJECT=$(echo "$RESULT" | jq -r '.target_subject // "?"' 2>/dev/null | tr -d '\r')
 
-trace "$TASK_ID" "scanned" "blockers=[$ALL_BLOCKERS] missing=$MISSING_COUNT subject='$TARGET_SUBJECT'"
+    trace "$TASK_ID" "scanned" "attempt=$attempt blockers=[$ALL_BLOCKERS] missing=$MISSING_COUNT subject='$TARGET_SUBJECT'"
+
+    [[ "${MISSING_COUNT:-0}" -le 0 ]] && break
+    [[ "$attempt" -ge "$RETRIES" ]] && break
+    attempt=$((attempt + 1))
+    sleep 0.5
+done
 
 if [[ "${MISSING_COUNT:-0}" -le 0 ]]; then
     trace "$TASK_ID" "pass" "blockers-cleared-or-none"
