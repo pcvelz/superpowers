@@ -47,6 +47,7 @@ SUITES=(
     test-run-hook-posix-sh.sh
     test-taskcreate-tier-hook.sh
     test-taskcreate-commit-strategy-hook.sh
+    test-uncommitted-work.sh
     test-user-gate-hooks.sh
     test-stop-wait-guard.sh
 )

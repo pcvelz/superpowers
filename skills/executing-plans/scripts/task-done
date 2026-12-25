@@ -5,7 +5,9 @@
 # A failing command records nothing: the task is not complete.
 #
 # Usage: task-done PLAN_FILE TASK_NUMBER BASE -- TEST_COMMAND [ARGS...]
-#   BASE is the SHA task-start printed; the completion line records BASE..HEAD.
+#   BASE is the SHA task-start printed, or a worktree-snapshot id. The
+#   completion line records the commits BASE..HEAD, or "working tree" when
+#   BASE is a snapshot or HEAD has not moved since BASE.
 # Exit: the test command's exit status.
 set -euo pipefail
 
@@ -50,6 +52,12 @@ fi
 
 last=$(grep -v '^[[:space:]]*$' "$log" | tail -n 1) || last="(no output)"
 [ -f "$ledger" ] || printf '# SDD ledger — plan: %s\n' "$plan" > "$ledger"
-line="Task $n: complete (commits $(git -C "$repo" rev-parse --short=7 "$base")..$(git -C "$repo" rev-parse --short=7 HEAD), tests: $cmd → $last)"
+# A range without commits would tell the reader the task's work is committed.
+head=$(git -C "$repo" rev-parse HEAD)
+where="working tree"
+if commit=$(git -C "$repo" rev-parse --verify --quiet "${base}^{commit}" 2>/dev/null) && [ "$commit" != "$head" ]; then
+  where="commits $(git -C "$repo" rev-parse --short=7 "$commit")..$(git -C "$repo" rev-parse --short=7 "$head")"
+fi
+line="Task $n: complete ($where, tests: $cmd → $last)"
 printf '%s\n' "$line" >> "$ledger"
 echo "ledger: $line"
