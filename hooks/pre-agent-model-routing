@@ -54,6 +54,7 @@ trace() {
         "${reason:+ | $reason}" >> "$TRACE_LOG" 2>/dev/null || true
 }
 
+# shellcheck disable=SC2089 # literal JSON constant, no expansions
 ALLOW='{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}'
 
 if [[ "${SUPERPOWERS_ROUTING_GUARD:-1}" == "0" ]]; then
@@ -61,6 +62,7 @@ if [[ "${SUPERPOWERS_ROUTING_GUARD:-1}" == "0" ]]; then
     echo "$ALLOW"; exit 0
 fi
 
+# shellcheck disable=SC2090 # $ALLOW is the literal JSON constant above
 trap 'trace "?" "error" "trap-ERR"; echo "$ALLOW"; exit 0' ERR
 
 INPUT=$(cat)
@@ -75,8 +77,8 @@ INPUT=$(cat)
 # producer's exit status so the fail-open fallbacks keep firing.
 # printf, not echo: where echo expands backslash escapes (POSIX-mode bash on
 # macOS, xpg_echo) a JSON "\n" turns into a raw newline and jq fails (#48).
-FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.tool_input.model // ""), (.tool_input.subagent_type // ""), (.cwd // ""), (.transcript_path // ""), (.tool_input.effort // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
-{ IFS= read -r TOOL_NAME; IFS= read -r AGENT_MODEL; IFS= read -r AGENT_TYPE; IFS= read -r CWD; IFS= read -r TRANSCRIPT_PATH; IFS= read -r CALL_EFFORT; } <<< "$FIELDS" || true
+FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.tool_input.model // ""), (.tool_input.subagent_type // ""), (.cwd // ""), (.transcript_path // ""), (.tool_input.effort // ""), (.session_id // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+{ IFS= read -r TOOL_NAME; IFS= read -r AGENT_MODEL; IFS= read -r AGENT_TYPE; IFS= read -r CWD; IFS= read -r TRANSCRIPT_PATH; IFS= read -r CALL_EFFORT; IFS= read -r SESSION_ID; } <<< "$FIELDS" || true
 
 [[ "$TOOL_NAME" != "Agent" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; echo "$ALLOW"; exit 0; }
 
@@ -174,6 +176,7 @@ ROUTING_LABEL="docs/superpowers/model-routing.json"
 if find_project_path "$ROUTING_LABEL"; then ROUTING_FILE="$project_path"; fi
 if [[ ! -f "$ROUTING_FILE" ]]; then
     ROUTING_FILE="$HOME/.claude/superpowers/model-routing.json"
+    # shellcheck disable=SC2088 # display label, the tilde is literal
     ROUTING_LABEL="~/.claude/superpowers/model-routing.json"
 fi
 
@@ -283,6 +286,25 @@ fi
     echo "$ALLOW"; exit 0
 }
 
+# The transcript is written late: a TaskUpdate in_progress and the Agent call
+# in the SAME assistant message leaves the update invisible here (the gate saw
+# no task and let a wrong model through). Claude Code's per-task store files
+# are already current at hook time, so the scan below merges them in: a store
+# file is the truth for its task id (status, subject, description, metadata),
+# tasks without a file keep the transcript, no store folder changes nothing.
+# Same convention as hooks/examples/stop-wait-guard.sh.
+[[ -z "$SESSION_ID" && -n "$TRANSCRIPT_PATH" ]] && { SESSION_ID="${TRANSCRIPT_PATH##*/}"; SESSION_ID="${SESSION_ID%.jsonl}"; }
+TASKS_DIR=""
+TASKS_DIR_FULL=""
+# Only a plainly safe session id may become a path component; anything else
+# (e.g. "../..") means the store lookup is skipped entirely.
+if [[ -n "$SESSION_ID" && "$SESSION_ID" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    TASKS_BASE="${SUPERPOWERS_TASKS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/tasks}"
+    # Read both layouts: interactive sessions use session-<sid8>, headless the full id.
+    TASKS_DIR="$TASKS_BASE/session-${SESSION_ID:0:8}"
+    TASKS_DIR_FULL="$TASKS_BASE/$SESSION_ID"
+fi
+
 # Walk the transcript: collect ALL in_progress tasks + their model/modelTier.
 # Bounded parallel dispatch means several tasks can be in_progress at once
 # (subagent-driven-development permits disjoint-files parallel streams); a
@@ -302,7 +324,7 @@ fi
 # byte poisons only its own line instead of disabling the gate for the session.
 # Output: four lines — task_id, has_pin, subject, comma-joined tiers.
 PY_SCAN='
-import json, re, sys
+import json, glob, os, re, sys
 path = sys.argv[1]
 
 creates = []       # (tool_use_id, meta) in creation order
@@ -374,6 +396,55 @@ for tid, desc in upd_desc.items():
 for tid, meta in upd_meta.items():
     tasks.setdefault(tid, {"subject": "", "description": "", "metadata": None})["metadata"] = meta
 
+# Merge the task store: files under the two folders handed in as argv[2:]
+# (session-<sid8> then the full id; either may not exist). A file is the
+# truth for its task id; a broken file (unreadable, not an object, no "id")
+# is skipped — a broken store must never raise. Tasks only the store shows
+# as in progress join `inprogress` in file-modification order, so the last
+# one started lands last.
+store = {}
+for d in sys.argv[2:]:
+    if not d or not os.path.isdir(d):
+        continue
+    for fp in glob.glob(os.path.join(glob.escape(d), "*.json")):
+        try:
+            tk = json.load(open(fp, encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(tk, dict) or not tk.get("id"):
+            continue
+        store[str(tk["id"])] = (tk, fp)
+
+def mtime(fp):
+    try:
+        return os.path.getmtime(fp)
+    except OSError:
+        return 0.0
+
+added = []
+for tid, (tk, fp) in store.items():
+    t = tasks.setdefault(tid, {"subject": "", "description": "", "metadata": None})
+    t["subject"] = tk.get("subject", "") or ""
+    t["description"] = tk.get("description", "") or ""
+    # No metadata key at all: keep whatever the transcript carried. A key
+    # (dict or not) makes the file the truth.
+    if "metadata" in tk:
+        md = tk["metadata"]
+        t["metadata"] = md if isinstance(md, dict) else None
+    st = tk.get("status")
+    if st == "in_progress":
+        if tid not in inprogress:
+            added.append((mtime(fp), tid))
+    elif st is not None:
+        # Any other status takes the task out of inprogress — pending
+        # (put back) just as much as completed/cancelled/deleted, matching
+        # pre-agent-task-dispatch-validate.
+        if tid in inprogress:
+            inprogress.remove(tid)
+added.sort()
+for _, tid in added:
+    inprogress.append(tid)
+
 def fence_meta(desc):
     m = re.search(r"```json:metadata\s*\n(.*?)\n```", desc, re.DOTALL)
     if not m:
@@ -415,7 +486,7 @@ print("\n".join([
 ]))
 '
 
-RESULT=$(python3 -c "$PY_SCAN" "$TRANSCRIPT_PATH" 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[0]}") || RESULT=$'?\nfalse\n\n'
+RESULT=$(python3 -c "$PY_SCAN" "$TRANSCRIPT_PATH" "$TASKS_DIR" "$TASKS_DIR_FULL" 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[0]}") || RESULT=$'?\nfalse\n\n'
 { IFS= read -r TASK_ID; IFS= read -r HAS_PIN; IFS= read -r SUBJECT; IFS= read -r TIERS_CSV; } <<< "$RESULT" || true
 TASK_ID="${TASK_ID:-?}"
 TIERS_DISPLAY="$TIERS_CSV"

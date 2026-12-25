@@ -345,6 +345,7 @@ INPUT=$(printf '{"tool_name":"Agent","tool_input":{"subagent_type":"general-purp
     "$WORK/tier-mechanical.jsonl" "$NOPROJ")
 rc=$(run_hook "$INPUT" HOME="$FAKEHOME")
 assert "violation blocks via user-level file" "2" "$rc"
+# shellcheck disable=SC2088 # asserting the literal tilde label in the message
 assert_stderr_contains "block message names user-level file" "~/.claude/superpowers/model-routing.json"
 rc=$(run_hook "$INPUT" HOME="$WORK")   # HOME without the file, no project file → dormant
 assert "dormant when neither file exists" "0" "$rc"
@@ -740,6 +741,143 @@ INPUT=$(printf '{"tool_name":"Agent","tool_input":{"subagent_type":"general-purp
     "$WORK/tier-mechanical.jsonl" "$WORK/parallelsessionproject")
 rc=$(run_hook "$INPUT")
 assert "tier=mechanical, model=opus, parallelSession key present → still block" "2" "$rc"
+echo ""
+
+# ---------------------------------------------------------------------------
+# Task-store tests: the transcript is written late, the per-task store files
+# are current. Same rule as the hook: a store file is the truth for its task
+# id; tasks without a file keep the transcript; no store folder changes nothing.
+# ---------------------------------------------------------------------------
+
+SID="deadbeef12345678"   # full session id; sid8 = deadbeef
+SID8="deadbeef"
+STORE="$WORK/tasks"
+export SUPERPOWERS_TASKS_DIR="$STORE"
+mkdir -p "$STORE/session-$SID8"
+
+# Store file shapes (single-quoted heredoc keeps the literal \n sequences).
+read -r -d '' STORE_MECH <<'EOF' || true
+{"id":"3","subject":"Store mechanical task","description":"**Goal:** x.\n\n```json:metadata\n{\"modelTier\":\"mechanical\",\"files\":[],\"verifyCommand\":\"true\",\"acceptanceCriteria\":[]}\n```","status":"in_progress","blocks":[],"blockedBy":[]}
+EOF
+read -r -d '' STORE_FRONTIER <<'EOF' || true
+{"id":"3","subject":"Store frontier task","description":"**Goal:** x.\n\n```json:metadata\n{\"modelTier\":\"frontier\",\"files\":[],\"verifyCommand\":\"true\",\"acceptanceCriteria\":[]}\n```","status":"in_progress","blocks":[],"blockedBy":[]}
+EOF
+read -r -d '' STORE_DONE1 <<'EOF' || true
+{"id":"1","subject":"Transcript task 1","description":"x","status":"completed","blocks":[],"blockedBy":[]}
+EOF
+read -r -d '' STORE_NATIVE_STANDARD <<'EOF' || true
+{"id":"1","subject":"Store native standard","description":"Short pointer, no fence.","status":"in_progress","blocks":[],"blockedBy":[],"metadata":{"modelTier":"standard"}}
+EOF
+
+store_input() { # $1=model $2=transcript $3=session-id field (JSON fragment)
+    printf '{"tool_name":"Agent","tool_input":{"subagent_type":"general-purpose","model":"%s","prompt":"go"},"transcript_path":"%s","cwd":"%s"%s}' \
+        "$1" "$2" "$WORK/project" "$3"
+}
+SIDFIELD=",\"session_id\":\"$SID\""
+
+echo "Test 36: transcript has no task, store (session-<sid8>) has mechanical task in progress"
+printf '%s\n' "$STORE_MECH" > "$STORE/session-$SID8/3.json"
+INPUT=$(store_input opus "$WORK/empty.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT")
+assert "store-only in_progress task, opus → block" "2" "$rc"
+INPUT=$(store_input haiku "$WORK/empty.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT")
+assert "store-only in_progress task, haiku → allow" "0" "$rc"
+echo ""
+
+echo "Test 37: same, store under the full session id folder"
+mkdir -p "$STORE/$SID"
+mv "$STORE/session-$SID8/3.json" "$STORE/$SID/3.json"
+INPUT=$(store_input opus "$WORK/empty.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT")
+assert "full-id folder store task, opus → block" "2" "$rc"
+INPUT=$(store_input haiku "$WORK/empty.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT")
+assert "full-id folder store task, haiku → allow" "0" "$rc"
+rm -f "$STORE/$SID/3.json"
+rmdir "$STORE/$SID"
+echo ""
+
+echo "Test 38: transcript shows mechanical in progress, store says completed + frontier in progress"
+printf '%s\n' "$STORE_DONE1" > "$STORE/session-$SID8/1.json"
+printf '%s\n' "$STORE_FRONTIER" > "$STORE/session-$SID8/3.json"
+INPUT=$(store_input opus "$WORK/tier-mechanical.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT")
+assert "store supersedes: frontier in progress now, opus → allow" "0" "$rc"
+echo ""
+
+echo "Test 39: transcript shows mechanical in progress, store says completed, nothing else"
+rm -f "$STORE/session-$SID8/3.json"
+INPUT=$(store_input opus "$WORK/tier-mechanical.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT")
+assert "store closed the only task, no in_progress anywhere → allow" "0" "$rc"
+rm -f "$STORE/session-$SID8/1.json"
+echo ""
+
+echo "Test 40: transcript shows mechanical in progress, store folder does not exist"
+INPUT=$(store_input opus "$WORK/tier-mechanical.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT" SUPERPOWERS_TASKS_DIR="$WORK/no-such-tasks-dir")
+assert "no store folder → transcript rules, opus → block" "2" "$rc"
+echo ""
+
+echo "Test 41: broken store entries are skipped, good task still gates"
+echo 'this is { not json' > "$STORE/session-$SID8/broken.json"
+echo '["a","json","list"]' > "$STORE/session-$SID8/list.json"
+printf '%s\n' "$STORE_MECH" > "$STORE/session-$SID8/3.json"
+INPUT=$(store_input opus "$WORK/empty.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT")
+assert "broken + list files skipped, mechanical in progress, opus → block" "2" "$rc"
+echo ""
+
+echo "Test 42: native metadata in the store file (no fence), tier standard"
+rm -f "$STORE/session-$SID8/broken.json" "$STORE/session-$SID8/list.json" "$STORE/session-$SID8/3.json"
+printf '%s\n' "$STORE_NATIVE_STANDARD" > "$STORE/session-$SID8/1.json"
+INPUT=$(store_input haiku "$WORK/empty.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT")
+assert "native-metadata tier=standard, haiku → block" "2" "$rc"
+assert_stderr_contains "names resolved model sonnet" "model 'sonnet'"
+rm -f "$STORE/session-$SID8/1.json"
+echo ""
+
+echo "Test 43: session id '../../etc' is rejected, store not read"
+printf '%s\n' "$STORE_DONE1" > "$STORE/session-$SID8/1.json"
+# If the store were read, task 1 would be completed → nothing in progress →
+# allow. The block proves the traversal-shaped id was skipped.
+INPUT=$(store_input opus "$WORK/tier-mechanical.jsonl" ",\"session_id\":\"../../etc\"")
+rc=$(run_hook "$INPUT")
+assert "traversal session id ignored, transcript rules, opus → block" "2" "$rc"
+rm -f "$STORE/session-$SID8/1.json"
+echo ""
+
+echo "Test 44: no session_id in input → id taken from the transcript file name"
+printf '%s\n' "$STORE_MECH" > "$STORE/session-$SID8/3.json"
+cp "$WORK/empty.jsonl" "$WORK/${SID}.jsonl"
+INPUT=$(store_input opus "$WORK/${SID}.jsonl" "")
+rc=$(run_hook "$INPUT")
+assert "session id from file name, store task found, opus → block" "2" "$rc"
+rm -f "$STORE/session-$SID8/3.json"
+echo ""
+
+echo "Test 45: store says the in-progress task went back to pending → allow"
+# Not just completed/cancelled/deleted: ANY store status other than
+# in_progress takes the task out (parity with pre-agent-task-dispatch-validate).
+printf '%s\n' '{"id":"1","subject":"Transcript task 1","description":"x","status":"pending","blocks":[],"blockedBy":[]}' > "$STORE/session-$SID8/1.json"
+INPUT=$(store_input opus "$WORK/tier-mechanical.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT")
+assert "store put the task back to pending, nothing in progress → allow" "0" "$rc"
+rm -f "$STORE/session-$SID8/1.json"
+echo ""
+
+echo "Test 46: store file without a metadata key keeps the transcript metadata"
+# Transcript task 1 carries native metadata tier=standard; the store file
+# (truth for status/subject/description) has no metadata key at all, so the
+# transcript's tier must still apply.
+printf '%s\n' '{"id":"1","subject":"Store short desc","description":"Short pointer, no metadata key.","status":"in_progress","blocks":[],"blockedBy":[]}' > "$STORE/session-$SID8/1.json"
+INPUT=$(store_input haiku "$WORK/native-metadata-tier.jsonl" "$SIDFIELD")
+rc=$(run_hook "$INPUT")
+assert "transcript native tier=standard survives, haiku → block" "2" "$rc"
+assert_stderr_contains "names resolved model sonnet" "model 'sonnet'"
+rm -f "$STORE/session-$SID8/1.json"
 echo ""
 
 echo "=== Summary: $FAILED failure(s) ==="

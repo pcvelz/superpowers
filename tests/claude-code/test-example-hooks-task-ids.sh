@@ -83,11 +83,13 @@ blockedby() {
     update u1 '{"taskId":"2","addBlockedBy":["1"]}'
 }
 
-# Runs a hook; sets DECISION to "<exit> <stderr>".
+# Runs a hook; sets DECISION to "<exit> <stderr>". HOME is isolated so a real
+# ~/.claude/tasks on the machine cannot leak into the task-store reading.
 decide() { # $1=hook file $2=payload JSON without transcript_path $3=transcript
     local rc
+    mkdir -p "$WORK/home"
     jq -c --arg p "$3" '. + {transcript_path:$p}' <<<"$2" \
-        | bash "$HOOKS/$1" >/dev/null 2>"$WORK/stderr"
+        | env HOME="$WORK/home" bash "$HOOKS/$1" >/dev/null 2>"$WORK/stderr"
     rc=$?
     DECISION="$rc $(cat "$WORK/stderr")"
 }
@@ -250,6 +252,48 @@ else
 fi
 }
 job update_cases
+
+# --- task store: the transcript lags, store files are current ---
+
+store_dispatch_cases() {
+    local sid="deadbeef12345678"
+    local dir="$WORK/tasks/session-deadbeef"
+    mkdir -p "$dir"
+    export SUPERPOWERS_TASKS_DIR="$WORK/tasks"
+
+    # Case 1: transcript without any task, store has a pinned task in progress.
+    text "just chatting" > "$WORK/store1.jsonl"
+    cat > "$dir/3.json" <<'EOF'
+{"id":"3","subject":"Store pinned task","description":"**Goal:** x.\n\n```json:metadata\n{\"model\":\"haiku\"}\n```","status":"in_progress","blocks":[],"blockedBy":[]}
+EOF
+    decide pre-agent-task-dispatch-validate.sh \
+        "{\"tool_name\":\"Agent\",\"tool_input\":{\"model\":\"opus\",\"prompt\":\"go\"},\"session_id\":\"$sid\"}" "$WORK/store1.jsonl"
+    check "store task unseen by transcript, opus vs pin haiku → block" 2
+    decide pre-agent-task-dispatch-validate.sh \
+        "{\"tool_name\":\"Agent\",\"tool_input\":{\"model\":\"haiku\",\"prompt\":\"go\"},\"session_id\":\"$sid\"}" "$WORK/store1.jsonl"
+    check "store task, haiku matches pin → allow" 0
+
+    # Case 3: transcript's pinned task completed in the store, another store
+    # task (newest) is in progress with a different pin.
+    dispatch string > "$WORK/store3.jsonl"
+    cat > "$dir/2.json" <<'EOF'
+{"id":"2","subject":"Task 2: measure","description":"x","status":"completed","blocks":[],"blockedBy":[]}
+EOF
+    cat > "$dir/3.json" <<'EOF'
+{"id":"3","subject":"Store opus task","description":"**Goal:** x.\n\n```json:metadata\n{\"model\":\"opus\"}\n```","status":"in_progress","blocks":[],"blockedBy":[]}
+EOF
+    decide pre-agent-task-dispatch-validate.sh \
+        "{\"tool_name\":\"Agent\",\"tool_input\":{\"model\":\"opus\",\"prompt\":\"go\"},\"session_id\":\"$sid\"}" "$WORK/store3.jsonl"
+    check "store supersedes transcript pin: opus task in progress, opus → allow" 0
+    rm -f "$dir/2.json" "$dir/3.json"
+
+    # Case 5: transcript shows a pinned task in progress, store folder absent
+    # (HOME is isolated, so the default store path does not exist either).
+    decide pre-agent-task-dispatch-validate.sh \
+        "{\"tool_name\":\"Agent\",\"tool_input\":{\"model\":\"opus\",\"prompt\":\"go\"},\"session_id\":\"$sid\"}" "$WORK/store3.jsonl"
+    check "no store folder → transcript rules, opus vs pin haiku → block" 2
+}
+job store_dispatch_cases
 
 for i in "${!PIDS[@]}"; do
     wait "${PIDS[$i]}" || FAILED=1

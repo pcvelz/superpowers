@@ -29,6 +29,7 @@ trace() {
         "${reason:+ | $reason}" >> "$TRACE_LOG" 2>/dev/null || true
 }
 
+# shellcheck disable=SC2089 # literal JSON constant, no expansions
 ALLOW='{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}'
 
 if [[ "${SUPERPOWERS_DISPATCH_GUARD:-1}" == "0" ]]; then
@@ -36,6 +37,7 @@ if [[ "${SUPERPOWERS_DISPATCH_GUARD:-1}" == "0" ]]; then
     echo "$ALLOW"; exit 0
 fi
 
+# shellcheck disable=SC2090 # $ALLOW is the literal JSON constant above
 trap 'trace "?" "error" "trap-ERR"; echo "$ALLOW"; exit 0' ERR
 
 INPUT=$(cat)
@@ -50,9 +52,28 @@ AGENT_PROMPT=$(echo "$INPUT" | jq -r '.tool_input.prompt // empty' 2>/dev/null |
 TRANSCRIPT_PATH=$(echo "$INPUT" | jq -r '.transcript_path // empty' 2>/dev/null | tr -d '\r')
 [[ -z "$TRANSCRIPT_PATH" || ! -f "$TRANSCRIPT_PATH" ]] && { trace "?" "skip" "no-transcript"; echo "$ALLOW"; exit 0; }
 
+# The task store (same convention as stop-wait-guard.sh) is already current
+# when this hook fires; the transcript lags behind. Same rule as
+# pre-agent-model-routing: a store file is the truth for its task id. Only a
+# plainly safe session id may become a path component; anything else (e.g.
+# "../..") means the store lookup is skipped entirely.
+SESSION_ID=$(echo "$INPUT" | jq -r '.session_id // empty' 2>/dev/null | tr -d '\r')
+if [[ -z "$SESSION_ID" && -n "$TRANSCRIPT_PATH" ]]; then
+    SESSION_ID="${TRANSCRIPT_PATH##*/}"
+    SESSION_ID="${SESSION_ID%.jsonl}"
+fi
+TASKS_DIR=""
+TASKS_DIR_FULL=""
+if [[ -n "$SESSION_ID" && "$SESSION_ID" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    TASKS_BASE="${SUPERPOWERS_TASKS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/tasks}"
+    # Read both layouts: interactive sessions use session-<sid8>, headless the full id.
+    TASKS_DIR="$TASKS_BASE/session-${SESSION_ID:0:8}"
+    TASKS_DIR_FULL="$TASKS_BASE/$SESSION_ID"
+fi
+
 # Walk the transcript: find the most recent in_progress task + its metadata.
 PY_SCAN='
-import json, re, sys
+import json, glob, os, re, sys
 path = sys.argv[1]
 
 tasks = {}         # tid -> {"subject", "description"}
@@ -133,6 +154,45 @@ for line in lines:
 out = {"task_id": current_inprogress, "subject": "",
        "subagentType": None, "model": None, "dispatchBrief": None}
 
+# Merge the task store: a file is the truth for its task id (status, subject,
+# description); a broken file (unreadable, not an object, no "id") is skipped —
+# a broken store must never raise. When the store says the transcript task
+# that was in progress moved on (or there is none), the in-progress store task
+# with the newest file modification time takes over.
+store = {}
+for d in sys.argv[2:]:
+    if not d or not os.path.isdir(d):
+        continue
+    for fp in glob.glob(os.path.join(glob.escape(d), "*.json")):
+        try:
+            tk = json.load(open(fp, encoding="utf-8"))
+        except Exception:
+            continue
+        if isinstance(tk, dict) and tk.get("id"):
+            store[str(tk["id"])] = (tk, fp)
+
+if store:
+    if current_inprogress and current_inprogress in store \
+            and store[current_inprogress][0].get("status") != "in_progress":
+        current_inprogress = None
+    if not current_inprogress:
+        def mtime(item):
+            try:
+                return os.path.getmtime(item[1][1])
+            except OSError:
+                return 0.0
+        cands = [it for it in store.items()
+                 if it[1][0].get("status") == "in_progress"]
+        if cands:
+            current_inprogress = max(cands, key=mtime)[0]
+    if current_inprogress and current_inprogress in store:
+        tk = store[current_inprogress][0]
+        t = tasks.setdefault(current_inprogress, {"subject": "", "description": ""})
+        t["subject"] = tk.get("subject", "") or ""
+        t["description"] = tk.get("description", "") or ""
+
+out["task_id"] = current_inprogress
+
 if current_inprogress and current_inprogress in tasks:
     t = tasks[current_inprogress]
     out["subject"] = t["subject"]
@@ -150,7 +210,7 @@ if current_inprogress and current_inprogress in tasks:
 print(json.dumps(out))
 '
 
-RESULT=$({ python3 -c "$PY_SCAN" "$TRANSCRIPT_PATH" 2>/dev/null || echo "{}"; } | tr -d '\r')
+RESULT=$({ python3 -c "$PY_SCAN" "$TRANSCRIPT_PATH" "$TASKS_DIR" "$TASKS_DIR_FULL" 2>/dev/null || echo "{}"; } | tr -d '\r')
 TASK_ID=$(echo "$RESULT" | jq -r '.task_id // "?"' 2>/dev/null | tr -d '\r')
 REQ_SUBTYPE=$(echo "$RESULT" | jq -r '.subagentType // empty' 2>/dev/null | tr -d '\r')
 REQ_MODEL=$(echo "$RESULT" | jq -r '.model // empty' 2>/dev/null | tr -d '\r')
