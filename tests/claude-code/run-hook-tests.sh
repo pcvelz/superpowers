@@ -33,7 +33,8 @@ QUIET=false
 
 # Per-file budget. The slowest suite here takes ~5s; 60s is pure headroom so a
 # genuinely hung suite fails the gate instead of wedging the commit forever.
-TIMEOUT_SECS=60
+# CI raises it: starting a process on Windows is many times slower.
+TIMEOUT_SECS="${HOOK_TEST_TIMEOUT:-60}"
 
 SUITES=(
     test-effort-routing-hook.sh

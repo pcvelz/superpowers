@@ -295,7 +295,8 @@ done <<< "$OPTIONS_LABELS"
 
 if [[ "$HAS_SUBAGENT" == "1" && "$HAS_PARALLEL" == "1" ]]; then
     # A "parallelSession" key in the routing file allows only its own separate-session option.
-    FORCED=$(jq -r '.parallelSession // empty' "$ROUTING_FILE" 2>/dev/null | tr -d '\r')
+    # Read on stdin: native Windows jq cannot open a Git Bash path that holds brackets.
+    FORCED=$(jq -r '.parallelSession // empty' 2>/dev/null < "$ROUTING_FILE" | tr -d '\r')
     DROP=""
     while IFS= read -r lbl; do
         case "$FORCED|$lbl" in

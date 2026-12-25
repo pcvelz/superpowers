@@ -157,6 +157,11 @@ rc=$(run_hook "$HOOKS/pre-agent-model-routing" "$(make_input Agent "$SUB" "$OPUS
 assert "agent gate blocks the wrong model" 2 "$rc"
 rc=$(run_hook "$HOOKS/pre-agent-model-routing" "$(make_input Agent "$SUB" "$PINNED_AGENT" "$AGENT_T")")
 assert "agent gate reads the repo's agent definition" 2 "$rc"
+if command -v cygpath >/dev/null 2>&1; then
+    # The form Claude Code sends on Windows: C:\Users\...
+    rc=$(run_hook "$HOOKS/pre-taskcreate-model-tier" "$(make_input TaskCreate "$(cygpath -w "$SUB")" "$TIER_TASK")")
+    assert "model-tier gate walks up from a Windows path" 2 "$rc"
+fi
 rc=$(run_start_hook bash "$HOOKS/session-start" "$SUB")
 assert "session-start exit code" 0 "$rc"
 assert_stdout_contains "session-start announces model routing" "<model-routing-active>"

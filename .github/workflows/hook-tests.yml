@@ -56,11 +56,15 @@ jobs:
           fi
 
       - name: Hook suites
+        env:
+          HOOK_TEST_TIMEOUT: 240
         run: |
           rc=0
           bash tests/claude-code/run-hook-tests.sh || rc=$?
-          # The runner only names the log of a failed suite, so print the logs.
+          # The runner only names the log of a failed suite, so print the
+          # failed checks of every log, then the end of each log.
           if [[ $rc -ne 0 ]]; then
+            grep -F -A 1 '[FAIL]' /tmp/superpowers-hook-test-*.log || true
             tail -n 40 /tmp/superpowers-hook-test-*.log
           fi
           exit "$rc"

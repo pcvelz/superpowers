@@ -77,8 +77,9 @@ if [[ ! -f "$ROUTING_FILE" ]]; then
     echo "$ALLOW"; exit 0
 fi
 
-# Verify routing file is parseable (fail-open if not).
-if ! jq empty "$ROUTING_FILE" 2>/dev/null; then
+# Verify routing file is parseable (fail-open if not). Read on stdin: native
+# Windows jq cannot open a Git Bash path that holds brackets.
+if ! jq empty 2>/dev/null < "$ROUTING_FILE"; then
     trace "?" "skip" "routing-file-unparseable"
     echo "$ALLOW"; exit 0
 fi

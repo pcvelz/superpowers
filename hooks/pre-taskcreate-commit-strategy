@@ -76,15 +76,16 @@ if [[ ! -f "$WORKFLOW_FILE" ]]; then
     echo "$ALLOW"; exit 0
 fi
 
-# Verify workflow file is parseable (fail-open if not).
-if ! jq empty "$WORKFLOW_FILE" 2>/dev/null; then
+# Verify workflow file is parseable (fail-open if not). Read on stdin: native
+# Windows jq cannot open a Git Bash path that holds brackets.
+if ! jq empty 2>/dev/null < "$WORKFLOW_FILE"; then
     trace "?" "skip" "workflow-file-unparseable"
     echo "$ALLOW"; exit 0
 fi
 
 # 4. Only "at-end" activates the gate; absent key or any other value →
 #    per-task default, byte-identical vanilla behavior.
-COMMIT_STRATEGY=$(jq -r '.commitStrategy // ""' "$WORKFLOW_FILE" 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[0]}")
+COMMIT_STRATEGY=$(jq -r '.commitStrategy // ""' 2>/dev/null < "$WORKFLOW_FILE" | tr -d '\r'; exit "${PIPESTATUS[0]}")
 if [[ "$COMMIT_STRATEGY" != "at-end" ]]; then
     trace "?" "skip" "strategy='$COMMIT_STRATEGY'"
     echo "$ALLOW"; exit 0
