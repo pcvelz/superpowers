@@ -260,6 +260,16 @@ assert_command_output \
     CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
     bash -c "cd '$noeffort_proj' && exec bash '$HOOK_UNDER_TEST'"
 
+enforce_proj="$(make_routing_project enforce-effort '{"mechanical":"haiku","standard":"sonnet","frontier":"inherit","enforceEffort": true}')"
+assert_command_output \
+    "enforced effort notice names the Agent effort parameter" \
+    "nested" \
+    "takes the effort of the call" \
+    "has no effort parameter" \
+    "$(make_home enforce-effort)" \
+    CLAUDE_PLUGIN_ROOT="$REPO_ROOT" \
+    bash -c "cd '$enforce_proj' && exec bash '$HOOK_UNDER_TEST'"
+
 novanilla_home="$(make_home vanilla-no-routing)"
 novanilla_proj="$TEST_ROOT/vanilla-no-routing/project"
 mkdir -p "$novanilla_proj"

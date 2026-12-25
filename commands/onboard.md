@@ -120,19 +120,19 @@ AskUserQuestion:
       - label: "Set my own per-tier values"
         description: "Choose an effort (low/medium/high/inherit) per tier; your values are written and labeled user-set."
       - label: "Pin and enforce the map"
-        description: "Write the recommended map AND turn on the dispatch gate for effort: a subagent dispatch that does not pin the tier's effort is blocked, same as a wrong model is. Requires dispatching through an effort-pinned agent type."
+        description: "Write the recommended map AND turn on the dispatch gate for effort: a subagent dispatch that does not pin the tier's effort is blocked, same as a wrong model is. Requires the effort parameter on the Agent call (Claude Code 2.1.292 or newer) or an effort-pinned agent type."
   ```
 
   - **Automatic** → write the tier mapping only; no effort keys.
   - **Pin the recommended map** → add `"effort": {"mechanical": "low", "standard": "medium", "frontier": "inherit"}` to the same write.
   - **Set my own** → ask one compact follow-up (`AskUserQuestion`, one question per tier or a single multi-part question) for the three tiers, then write the chosen values as the `"effort"` map. Warn inline if a mid-tier model is set above medium (costs frontier-class money for lower fidelity).
   - **Pin and enforce** → write the same `"effort"` map AND `"enforceEffort": true`. Tell the user plainly that this changes **two** things, not one:
-    - **Effort** becomes enforced: the dispatch gate resolves the effort pinned by the dispatch's `subagent_type` (agent-definition frontmatter `effort:`) and blocks a mismatch.
+    - **Effort** becomes enforced: the dispatch gate takes the effort of the call (the Agent `effort` parameter, Claude Code 2.1.292 or newer; a fork ignores it), else the effort pinned by the dispatch's `subagent_type` (agent-definition frontmatter `effort:`), and blocks a mismatch.
     - **Model** becomes enforced for effort-pinned agent types too. An agent definition that pins `effort:` but no `model:` previously got an unconditional model exemption when the call passed a model parameter; with enforcement on, that parameter is checked against the task's tier like any other. This matters for any agent definition carrying a bare `effort:` key, including ones the user wrote for unrelated reasons. With enforcement off, the old exemption is untouched.
 
     Both dials are then checked independently. Off-switch: remove the `enforceEffort` key — that restores the previous behavior for both.
 
-    **Also write the effort-pinned agent definitions**, because enforcement is unusable without at least one. Create these three files in the scope's agents directory — `<cwd>/.claude/agents/` for this-project scope, `~/.claude/agents/` for user-level — substituting low/medium/high in each:
+    **Also write the effort-pinned agent definitions**, for dispatches that do not pass the `effort` parameter. Create these three files in the scope's agents directory — `<cwd>/.claude/agents/` for this-project scope, `~/.claude/agents/` for user-level — substituting low/medium/high in each:
 
     ```markdown
     ---
@@ -173,7 +173,7 @@ AskUserQuestion:
   - **Always subagents** → add `"parallelSession": "subagent-driven-development"` to the same write.
   - **Always inline** → add `"parallelSession": "executing-plans"` to the same write.
 
-After writing the file, tell the user: the plugin's routing gates activate immediately (they check for this file on every relevant tool call), and from the next session on a routing notice is injected at session start. No restart, no settings edits, no hook registration needed. Off-switch: delete the file. Also note: the notice includes a recommended per-tier thinking-effort map (implicit default; an `"effort"` key in the file overrides it). By default effort is advisory — the session-start notice is the whole delivery mechanism. If the user chose "Pin and enforce", it is not: the `Agent` tool has no effort parameter, but it does carry `subagent_type`, and the dispatch gate resolves that agent definition's frontmatter `effort:` and blocks a dispatch that does not match the tier's effort.
+After writing the file, tell the user: the plugin's routing gates activate immediately (they check for this file on every relevant tool call), and from the next session on a routing notice is injected at session start. No restart, no settings edits, no hook registration needed. Off-switch: delete the file. Also note: the notice includes a recommended per-tier thinking-effort map (implicit default; an `"effort"` key in the file overrides it). By default effort is advisory — the session-start notice is the whole delivery mechanism. If the user chose "Pin and enforce", it is not: the dispatch gate takes the `effort` parameter of the `Agent` call (Claude Code 2.1.292 or newer), else the frontmatter `effort:` of the `subagent_type` definition, and blocks a dispatch that does not match the tier's effort.
 
 ## Feature 3: User-Thrown Gate Enforcement Hooks
 
