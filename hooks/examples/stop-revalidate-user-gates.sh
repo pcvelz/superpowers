@@ -173,7 +173,7 @@ for tid, t in tasks.items():
     if "USER-ORDERED GATE" in desc.upper():
         t["userGate"] = True
 
-# Completion keywords in the last assistant text — broad enough to catch
+# Completion keywords in the last assistant text - broad enough to catch
 # the language models actually use when declaring a plan finished.
 keywords = [
     "plan complete",
@@ -188,7 +188,7 @@ keywords = [
     "both gates pass",
     "gate passed",
     "gate passes",
-    "verification gate — passes",
+    "verification gate \u2014 passes",
     "verification gate passed",
     "plan 0",  # catches "Plan 0-7 done" style
     "tasks 0",  # catches "Tasks 0-7 + Gate 1 done"

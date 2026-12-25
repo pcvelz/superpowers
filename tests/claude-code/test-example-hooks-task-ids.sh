@@ -557,6 +557,32 @@ inflight_blockedby_cases() {
 }
 job inflight_blockedby_cases
 
+# --- escaped non-ASCII in hook python bodies must still match the real chars ---
+
+ascii_escape_cases() {
+    local curly dash
+    curly=$(printf '\xe2\x80\x99')   # right single quote
+    dash=$(printf '\xe2\x80\x94')    # em dash
+    local dir="$WORK/tasks/session-deadbeef"
+    mkdir -p "$dir"
+    export SUPERPOWERS_TASKS_DIR="$WORK/tasks"
+    printf '%s\n' '{"id":"1","subject":"Task 1: x","status":"in_progress","blocks":[],"blockedBy":[]}' > "$dir/1.json"
+    # stop-wait-guard's WAIT regex carries \u2019 (raw pattern): it must
+    # still match a real curly quote in the assistant text.
+    { use s1 Skill '{"skill":"superpowers-extended-cc:executing-plans"}';
+      text "I${curly}ll continue once the report lands."; } > "$WORK/wait-curly.jsonl"
+    decide stop-wait-guard.sh \
+        '{"session_id":"deadbeef12345678"}' "$WORK/wait-curly.jsonl"
+    check "real curly quote matches the escaped regex → block" 2
+    # stop-revalidate-user-gates' completion keywords carry \u2014: the real
+    # em dash must still trigger the claim check (gate closed without proof
+    # -> block; a broken escape would not match and would allow).
+    { gate_closed string; text "verification gate ${dash} passes"; } > "$WORK/proof-dash.jsonl"
+    decide stop-revalidate-user-gates.sh '{}' "$WORK/proof-dash.jsonl"
+    check "real em dash matches the escaped keyword → block" 2
+}
+job ascii_escape_cases
+
 for i in "${!PIDS[@]}"; do
     wait "${PIDS[$i]}" || FAILED=1
     cat "$WORK/job$i/out"

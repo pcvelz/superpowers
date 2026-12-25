@@ -153,6 +153,95 @@ silence "$EX/stop-wait-guard.sh" \
     '{"transcript_path":"'$WORK'/missing.jsonl"}' \
     '{"transcript_path":"'$WORK'/plain-text.jsonl"}'
 
+# --- the Python parts of the hooks must be plain ASCII ---
+# The hooks hand their Python code to `python3 -c`. Under PYTHONUTF8=0 with
+# LC_ALL=C (native Windows stand-in, and Linux containers), python3 cannot
+# even DECODE a non-ASCII command line: it errors out and the hook's fail-open
+# silently stops checking (measured: 4 cases of test-example-hooks-task-ids
+# failed in a Debian 12 container for one curly quote / long dash in a python
+# comment). Shell comments, block messages and everything user-visible are out
+# of scope — only python bodies (PY_* variables, heredocs handed to python3,
+# inline `python3 -c '...'` / `python3 -c "..."` spans) must be ASCII.
+ASCII_REPORT=$(python3 - "$HOOKS" <<'PYEOF'
+import glob, os, re, sys
+
+base = sys.argv[1]
+files = sorted(p for p in glob.glob(os.path.join(base, "*")) + glob.glob(os.path.join(base, "examples", "*")) if os.path.isfile(p))
+
+def python_segments(lines):
+    segs = []
+    n = len(lines)
+    i = 0
+    while i < n:
+        l = lines[i]
+        # PY_* variable body: opening line is  VAR='  with nothing after the quote
+        if re.match(r"^(?:[A-Za-z_]+ *= *)?PY_[A-Za-z_0-9]*='\s*$", l):
+            j = i + 1
+            while j < n and lines[j] != "'":
+                j += 1
+            segs.append((i + 2, j + 1))  # 1-based body range, closing quote at j
+            i = j + 1
+            continue
+        # heredoc handed to python3
+        if "python3" in l and re.search(r"<<'[A-Za-z_]+'", l):
+            delim = re.search(r"<<'([A-Za-z_]+)'", l).group(1)
+            j = i + 1
+            while j < n and lines[j] != delim:
+                j += 1
+            segs.append((i + 2, j + 1))
+            i = j + 1
+            continue
+        # inline python3 -c ' ... ' (possibly multiline)
+        m = re.search(r"python3 -c '(.*)$", l)
+        if m:
+            if "'" in m.group(1):
+                i += 1
+                continue
+            j = i + 1
+            while j < n and "'" not in lines[j]:
+                j += 1
+            segs.append((i + 2, j + 1))
+            i = j + 1
+            continue
+        # inline python3 -c " ... " (possibly multiline)
+        m = re.search(r'python3 -c "(.*)$', l)
+        if m:
+            if '"' in m.group(1):
+                i += 1
+                continue
+            j = i + 1
+            while j < n and not lines[j].startswith('"'):
+                j += 1
+            segs.append((i + 2, j + 1))
+            i = j + 1
+            continue
+        i += 1
+    return segs
+
+bad = []
+for path in files:
+    lines = open(path, encoding="utf-8").read().split("\n")
+    for start, end in python_segments(lines):
+        for ln in range(start, end + 1):
+            for ch in lines[ln - 1]:
+                if ord(ch) > 127:
+                    rel = os.path.relpath(path, base)
+                    bad.append(f"hooks/{rel}:{ln}: U+{ord(ch):04X}")
+                    break
+if bad:
+    print("\n".join(bad))
+PYEOF
+)
+if [[ -n "$ASCII_REPORT" ]]; then
+    echo "  [FAIL] non-ASCII characters inside hook python bodies:"
+    while IFS= read -r line; do
+        echo "         $line"
+    done <<< "$ASCII_REPORT"
+    FAILED=$((FAILED + 1))
+else
+    echo "  [PASS] all python bodies in hooks/ are plain ASCII"
+fi
+
 echo ""
 echo "=== Summary: $FAILED failure(s) ==="
 exit "$FAILED"

@@ -88,7 +88,7 @@ except Exception:
     sys.exit(0)
 
 # ids of TaskUpdate calls are added to `pending` as their calls are seen;
-# only their results matter — result presence decides what is still running —
+# only their results matter - result presence decides what is still running -
 # so tool_result lines are parsed only while one of these ids is pending: a
 # plain substring test per line, and the set stays tiny because results
 # follow their call within a few lines.
@@ -177,7 +177,7 @@ for line in lines:
 # Apply status updates in transcript order; error-resulted ones never
 # happened. Track in-flight ones (no result at all): still running, so
 # their status is newer than the store (see the store merge below). A later
-# update of the same task WITH a result ends the in-flight state — a call
+# update of the same task WITH a result ends the in-flight state - a call
 # killed mid-flight leaves a result-less update behind, and the next settled
 # update settles it.
 inflight = {}
@@ -195,7 +195,7 @@ out = {"task_id": current_inprogress, "subject": "",
        "subagentType": None, "model": None, "dispatchBrief": None}
 
 # Merge the task store: a file is the truth for its task id (status, subject,
-# description); a broken file (unreadable, not an object, no "id") is skipped —
+# description); a broken file (unreadable, not an object, no "id") is skipped -
 # a broken store must never raise. Precedence races: a transcript TaskUpdate
 # whose tool_result has not arrived yet is still running and its status counts
 # above the store; an error-resulted update never counted (#60). Otherwise,

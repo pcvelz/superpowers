@@ -347,7 +347,7 @@ except Exception:
 # time the store can be OLDER than the transcript (a call still running) as
 # easily as the transcript is older than the store (written late).
 #   1. A transcript TaskUpdate with a status whose tool_result has not
-#      arrived yet is still running — its status counts, above the store.
+#      arrived yet is still running - its status counts, above the store.
 #      The last one counts when there are more.
 #   2. Otherwise the store file, when there is one.
 #   3. Otherwise the transcript, as before.
@@ -443,7 +443,7 @@ for tid, meta in upd_meta.items():
 # Merge the task store: files under the two folders handed in as argv[2:]
 # (session-<sid8> then the full id; either may not exist). A file is the
 # truth for its task id; a broken file (unreadable, not an object, no "id")
-# is skipped — a broken store must never raise. Tasks only the store shows
+# is skipped - a broken store must never raise. Tasks only the store shows
 # as in progress join `inprogress` in file-modification order, so the last
 # one started lands last.
 store = {}
@@ -482,7 +482,7 @@ for tid, (tk, fp) in store.items():
         if tid not in inprogress:
             added.append((mtime(fp), tid))
     elif st is not None:
-        # Any other status takes the task out of inprogress — pending
+        # Any other status takes the task out of inprogress - pending
         # (put back) just as much as completed/cancelled/deleted, matching
         # pre-agent-task-dispatch-validate.
         if tid in inprogress:

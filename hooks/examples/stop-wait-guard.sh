@@ -110,7 +110,7 @@ except Exception:
 path, tasks_dirs = sys.argv[1], sys.argv[2:]
 
 WAIT = re.compile(
-    r"(waiting (on|for|out)|wait for|I['’]ll continue|will continue|will proceed|"
+    r"(waiting (on|for|out)|wait for|I['\u2019]ll continue|will continue|will proceed|"
     r"once (it|they|the \w+) (reports?|completes?|finish(es)?)|"
     r"when (it|they|the \w+) (reports?|completes?|finish(es)?)|"
     r"after (it|they|the \w+) (completes?|finish(es)?)|"

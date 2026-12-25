@@ -195,7 +195,7 @@ with f:
                 if name == "Agent" or (name == "TaskUpdate" and inp.get("status") == "in_progress"):
                     handled_pos = pos
 
-                # Execution disarm signals — Skill tool_use
+                # Execution disarm signals - Skill tool_use
                 if name == "Skill":
                     skill_val = inp.get("skill", "") or ""
                     if (skill_val in ("subagent-driven-development", "executing-plans", "execute-plan")

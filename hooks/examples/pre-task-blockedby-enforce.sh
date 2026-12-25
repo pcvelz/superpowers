@@ -112,7 +112,7 @@ except Exception:
     sys.exit(0)
 
 # ids of TaskUpdate calls are added to `pending` as their calls are seen;
-# only their results matter — result presence decides what is still running —
+# only their results matter - result presence decides what is still running -
 # so tool_result lines are parsed only while one of these ids is pending: a
 # plain substring test per line, and the set stays tiny because results
 # follow their call within a few lines.
@@ -228,7 +228,7 @@ inflight.pop(target, None)
 # store file is the truth for status and blockedBy, so a blocker closed in
 # the same message as this call still counts as closed. Tasks without a
 # file keep the transcript; a broken file (unreadable, not an object, no
-# "id") is skipped — a broken store must never raise.
+# "id") is skipped - a broken store must never raise.
 store = {}
 for d in sys.argv[3:]:
     if not d or not os.path.isdir(d):

@@ -92,11 +92,11 @@ next_id = 1
 # Track line indices for the scan window below: where the most recent
 # in_progress status change occurred for this taskId, and all assistant-text
 # messages. If evidence already appears between in_progress and the close,
-# the hook should NOT re-fire — that is what "already validated" means.
+# the hook should NOT re-fire - that is what "already validated" means.
 last_inprogress_idx = -1
-text_indices = []  # list of (line_idx, text) — assistant text messages
-user_text_indices = []  # list of (line_idx, text) — only true user messages, not tool_results
-tool_result_indices = []  # list of (line_idx, text) — tool_result content (subagent reports, Bash output)
+text_indices = []  # list of (line_idx, text) - assistant text messages
+user_text_indices = []  # list of (line_idx, text) - only true user messages, not tool_results
+tool_result_indices = []  # list of (line_idx, text) - tool_result content (subagent reports, Bash output)
 
 # Hard mode (PreToolUse) counts only a real human turn. Injected reminders,
 # hook feedback and messages from other agents are user-type entries too.
@@ -296,14 +296,14 @@ out["human_in_window"] = last_inprogress_idx >= 0 and any(
 
 # Agent-last-output assessment: catches "verified / tested / passed / result /
 # works / completed" style signals. Scans assistant text AND tool_result content
-# in the window — subagent reports arrive as tool_result entries, and a close
+# in the window - subagent reports arrive as tool_result entries, and a close
 # right after a successful subagent return would otherwise look silent.
 assess_re = re.compile(
     r"\b(verified|confirmed|tested|checked|passed|success|succeeded|result|output|works?|working"
     r"|acceptance|criterion|criteria|proven|observed|shows?|displayed|returned|exit\s*0|all\s+green"
     r"|done|complete|built|created|written|wrote"
     # Issue #19: legitimate assessment vocabulary the original list omitted.
-    # Multi-character / low-ambiguity tokens only — bare singles like
+    # Multi-character / low-ambiguity tokens only - bare singles like
     # read|run|ran|noted|applied|called are deliberately excluded because
     # they appear in non-assessment narration ("I will read the file",
     # "run it later", "as noted above") and would let silent closes pass.
@@ -345,7 +345,7 @@ if not out["agent_last_assessment"]:
             break
 
 # Note (issue #19): a digit+word-count fallback ("structured narration counts
-# as assessment") was prototyped here and removed after adversarial testing —
+# as assessment") was prototyped here and removed after adversarial testing -
 # deferral closes with incidental digits ("task 1 of 5 out of the way, moving
 # on") passed it, inverting the purpose of this hook. Keyword vocabulary plus the
 # SUPERPOWERS_USERGATE_KEYWORDS extension carry the false-positive fix instead.
@@ -359,7 +359,7 @@ if not out["agent_last_assessment"]:
 #     ["v3", "migrated", "new-flow"]          # axis 2: post-state
 #   ]
 #
-# Use cases: A/B refactor, v2→v3 migration, perf before/after, security
+# Use cases: A/B refactor, v2->v3 migration, perf before/after, security
 # pre/post-fix, multi-arm experiments (3+ axes), etc. Fully generic.
 #
 # Shortcut: `requireABCompare: true` expands to a canonical before/after pair.
