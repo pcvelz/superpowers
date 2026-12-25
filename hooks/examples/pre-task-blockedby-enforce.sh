@@ -41,31 +41,28 @@ trace() {
         "${reason:+ | $reason}" >> "$TRACE_LOG" 2>/dev/null || true
 }
 
-# shellcheck disable=SC2089 # literal JSON constant, no expansions
-ALLOW='{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}'
 
 if [[ "${SUPERPOWERS_BLOCKEDBY_GUARD:-1}" == "0" ]]; then
     trace "?" "skip" "guard=0"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # Fail-open.
-# shellcheck disable=SC2090 # $ALLOW is the literal JSON constant above
-trap 'trace "?" "error" "trap-ERR"; echo "$ALLOW"; exit 0' ERR
+trap 'trace "?" "error" "trap-ERR"; exit 0' ERR
 
 INPUT=$(cat)
 
 TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null | tr -d '\r')
-[[ "$TOOL_NAME" != "TaskUpdate" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; echo "$ALLOW"; exit 0; }
+[[ "$TOOL_NAME" != "TaskUpdate" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; exit 0; }
 
 STATUS=$(echo "$INPUT" | jq -r '.tool_input.status // empty' 2>/dev/null | tr -d '\r')
-[[ "$STATUS" != "in_progress" ]] && { trace "?" "skip" "status=$STATUS"; echo "$ALLOW"; exit 0; }
+[[ "$STATUS" != "in_progress" ]] && { trace "?" "skip" "status=$STATUS"; exit 0; }
 
 TASK_ID=$(echo "$INPUT" | jq -r '.tool_input.taskId // empty' 2>/dev/null | tr -d '\r')
-[[ -z "$TASK_ID" ]] && { trace "?" "skip" "no-task-id"; echo "$ALLOW"; exit 0; }
+[[ -z "$TASK_ID" ]] && { trace "?" "skip" "no-task-id"; exit 0; }
 
 TRANSCRIPT_PATH=$(echo "$INPUT" | jq -r '.transcript_path // empty' 2>/dev/null | tr -d '\r')
-[[ -z "$TRANSCRIPT_PATH" || ! -f "$TRANSCRIPT_PATH" ]] && { trace "$TASK_ID" "skip" "no-transcript"; echo "$ALLOW"; exit 0; }
+[[ -z "$TRANSCRIPT_PATH" || ! -f "$TRANSCRIPT_PATH" ]] && { trace "$TASK_ID" "skip" "no-transcript"; exit 0; }
 
 # The task store (same convention as stop-wait-guard.sh) is already current
 # when this hook fires; the transcript lags behind — a blocker completed in
@@ -300,7 +297,7 @@ done
 
 if [[ "${MISSING_COUNT:-0}" -le 0 ]]; then
     trace "$TASK_ID" "pass" "blockers-cleared-or-none"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 trace "$TASK_ID" "block" "missing=$MISSING_COUNT"

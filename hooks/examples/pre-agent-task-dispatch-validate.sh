@@ -29,28 +29,25 @@ trace() {
         "${reason:+ | $reason}" >> "$TRACE_LOG" 2>/dev/null || true
 }
 
-# shellcheck disable=SC2089 # literal JSON constant, no expansions
-ALLOW='{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}'
 
 if [[ "${SUPERPOWERS_DISPATCH_GUARD:-1}" == "0" ]]; then
     trace "?" "skip" "guard=0"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
-# shellcheck disable=SC2090 # $ALLOW is the literal JSON constant above
-trap 'trace "?" "error" "trap-ERR"; echo "$ALLOW"; exit 0' ERR
+trap 'trace "?" "error" "trap-ERR"; exit 0' ERR
 
 INPUT=$(cat)
 
 TOOL_NAME=$(echo "$INPUT" | jq -r '.tool_name // empty' 2>/dev/null | tr -d '\r')
-[[ "$TOOL_NAME" != "Agent" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; echo "$ALLOW"; exit 0; }
+[[ "$TOOL_NAME" != "Agent" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; exit 0; }
 
 AGENT_SUBTYPE=$(echo "$INPUT" | jq -r '.tool_input.subagent_type // empty' 2>/dev/null | tr -d '\r')
 AGENT_MODEL=$(echo "$INPUT" | jq -r '.tool_input.model // empty' 2>/dev/null | tr -d '\r')
 AGENT_PROMPT=$(echo "$INPUT" | jq -r '.tool_input.prompt // empty' 2>/dev/null | tr -d '\r')
 
 TRANSCRIPT_PATH=$(echo "$INPUT" | jq -r '.transcript_path // empty' 2>/dev/null | tr -d '\r')
-[[ -z "$TRANSCRIPT_PATH" || ! -f "$TRANSCRIPT_PATH" ]] && { trace "?" "skip" "no-transcript"; echo "$ALLOW"; exit 0; }
+[[ -z "$TRANSCRIPT_PATH" || ! -f "$TRANSCRIPT_PATH" ]] && { trace "?" "skip" "no-transcript"; exit 0; }
 
 # The task store (same convention as stop-wait-guard.sh) is already current
 # when this hook fires; the transcript lags behind. Same rule as
@@ -269,7 +266,7 @@ SUBJECT=$(echo "$RESULT" | jq -r '.subject // "?"' 2>/dev/null | tr -d '\r')
 # Nothing required → pass.
 if [[ -z "$REQ_SUBTYPE" && -z "$REQ_MODEL" && -z "$REQ_BRIEF" ]]; then
     trace "$TASK_ID" "pass" "no-dispatch-requirement"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 trace "$TASK_ID" "parsed" "req_subtype=$REQ_SUBTYPE req_model=$REQ_MODEL req_brief_len=${#REQ_BRIEF}"
@@ -287,7 +284,7 @@ fi
 
 if [[ ${#MISMATCHES[@]} -eq 0 ]]; then
     trace "$TASK_ID" "pass" "dispatch-matches-requirement"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 trace "$TASK_ID" "block" "dispatch-mismatch count=${#MISMATCHES[@]}"

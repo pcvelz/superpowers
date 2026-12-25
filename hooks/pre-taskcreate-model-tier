@@ -24,15 +24,13 @@ trace() {
         "${reason:+ | $reason}" >> "$TRACE_LOG" 2>/dev/null || true
 }
 
-ALLOW='{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}'
-
 # 1. Kill switch.
 if [[ "${SUPERPOWERS_ROUTING_GUARD:-1}" == "0" ]]; then
     trace "?" "skip" "guard=0"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
-trap 'trace "?" "error" "trap-ERR"; echo "$ALLOW"; exit 0' ERR
+trap 'trace "?" "error" "trap-ERR"; exit 0' ERR
 
 INPUT=$(cat)
 
@@ -50,7 +48,7 @@ INPUT=$(cat)
 FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.cwd // ""), (.tool_input.subject // "?"), (.transcript_path // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 { IFS= read -r TOOL_NAME; IFS= read -r CWD; IFS= read -r SUBJECT; IFS= read -r TRANSCRIPT_PATH; } <<< "$FIELDS" || true
 
-[[ "$TOOL_NAME" != "TaskCreate" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; echo "$ALLOW"; exit 0; }
+[[ "$TOOL_NAME" != "TaskCreate" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; exit 0; }
 
 # 3. Locate routing file: project first, then user-level default. First found wins.
 CWD="${CWD:-$PWD}"
@@ -74,14 +72,14 @@ fi
 
 if [[ ! -f "$ROUTING_FILE" ]]; then
     trace "?" "skip" "no-routing-file"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # Verify routing file is parseable (fail-open if not). Read on stdin: native
 # Windows jq cannot open a Git Bash path that holds brackets.
 if ! jq empty 2>/dev/null < "$ROUTING_FILE"; then
     trace "?" "skip" "routing-file-unparseable"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # 4. Extract tool_input.description; fence-less tasks are allowed ONLY when
@@ -124,7 +122,7 @@ if [[ -z "$HAS_FENCE" && -z "$HAS_NATIVE_METADATA" ]]; then
 
     if [[ -z "$PLAN_SHAPED" ]]; then
         trace "?" "skip" "no-metadata-fence subject=$SUBJECT"
-        echo "$ALLOW"; exit 0
+        exit 0
     fi
 
     # Plan shape alone is not enough: numbered "Step N:" checklists are common
@@ -197,7 +195,7 @@ print("yes" if pending else "no")
     fi
     if [[ "$IN_PLAN_FLOW" != "yes" ]]; then
         trace "?" "skip" "plan-shaped-outside-plan-flow signal=$PLAN_SHAPED subject=$SUBJECT"
-        echo "$ALLOW"; exit 0
+        exit 0
     fi
 
     trace "?" "block" "plan-shaped-without-fence signal=$PLAN_SHAPED subject=$SUBJECT"
@@ -242,7 +240,7 @@ fi
 
 if [[ -z "$FENCE_JSON" ]]; then
     trace "?" "skip" "fence-extract-failed subject=$SUBJECT"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # Parse + extract model/modelTier in ONE jq pass (was a jq-empty validation
@@ -251,28 +249,26 @@ fi
 # fail-open, same observable behavior as before.
 PINTIER=$(printf '%s\n' "$FENCE_JSON" | jq -r '[(.model // ""), (.modelTier // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}") || {
     trace "?" "skip" "fence-unparseable subject=$SUBJECT"
-    echo "$ALLOW"; exit 0
+    exit 0
 }
 { IFS= read -r MODEL_PIN; IFS= read -r MODEL_TIER; } <<< "$PINTIER" || true
 
 # 6. Concrete model pin → allow (pin overrides tier).
 if [[ -n "$MODEL_PIN" ]]; then
     trace "?" "pass" "pin-present model=$MODEL_PIN subject=$SUBJECT"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # 7. Valid modelTier present → allow.
 if [[ "$MODEL_TIER" == "mechanical" || "$MODEL_TIER" == "standard" || "$MODEL_TIER" == "frontier" ]]; then
     trace "?" "pass" "tier-ok tier=$MODEL_TIER subject=$SUBJECT"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # 8. Missing or invalid modelTier → BLOCK.
 if [[ -z "$MODEL_TIER" ]]; then
-    PROBLEM="none"
     PROBLEM_DESC="has none"
 else
-    PROBLEM="invalid value '$MODEL_TIER'"
     PROBLEM_DESC="has invalid value '$MODEL_TIER'"
 fi
 

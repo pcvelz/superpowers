@@ -41,14 +41,12 @@ trace() {
         "${reason:+ | $reason}" >> "$TRACE_LOG" 2>/dev/null || true
 }
 
-ALLOW='{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}'
-
 if [[ "${SUPERPOWERS_ROUTING_GUARD:-1}" == "0" ]]; then
     trace "?" "skip" "guard=0"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
-trap 'trace "?" "error" "trap-ERR"; echo "$ALLOW"; exit 0' ERR
+trap 'trace "?" "error" "trap-ERR"; exit 0' ERR
 
 INPUT=$(cat)
 
@@ -65,7 +63,7 @@ INPUT=$(cat)
 FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.cwd // ""), (.transcript_path // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 { IFS= read -r TOOL_NAME; IFS= read -r CWD; IFS= read -r TRANSCRIPT_PATH; } <<< "$FIELDS" || true
 
-[[ "$TOOL_NAME" != "AskUserQuestion" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; echo "$ALLOW"; exit 0; }
+[[ "$TOOL_NAME" != "AskUserQuestion" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; exit 0; }
 
 # Locate routing file: project first, then user-level default. First found wins.
 [[ -z "$CWD" ]] && CWD="$PWD"
@@ -89,12 +87,12 @@ fi
 
 if [[ ! -f "$ROUTING_FILE" ]]; then
     trace "?" "skip" "no-routing-file"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 [[ -z "$TRANSCRIPT_PATH" || ! -f "$TRANSCRIPT_PATH" ]] && {
     trace "?" "skip" "no-transcript"
-    echo "$ALLOW"; exit 0
+    exit 0
 }
 
 # Walk the transcript to determine armed state.
@@ -274,7 +272,7 @@ SCAN_RESULT=$(python3 -c "$PY_SCAN" "$TRANSCRIPT_PATH" 2>/dev/null | tr -d '\r';
 
 if [[ "$ARMED" != "true" ]]; then
     trace "?" "not-armed" "arm_pos=${ARM_POS:-null}"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # Armed — inspect this call's questions[0]. Two jq passes (was five); the
@@ -384,7 +382,7 @@ PYEOF
     if [[ -n "$CTX_PCT" && -n "$RECOMMENDED" ]]; then
         if [[ "$RECOMMENDED" == "subagent" && "$CTX_PCT" -ge "$CTX_PCT_LIMIT" && "$CTX_KNOWN" != "1" ]]; then
             trace "?" "handoff-compliant" "window unproven, ctx=${CTX_PCT}% of 200k or less of 1M, rec=subagent"
-            echo "$ALLOW"; exit 0
+            exit 0
         fi
         if [[ "$RECOMMENDED" == "subagent" && "$CTX_PCT" -ge "$CTX_PCT_LIMIT" ]]; then
             trace "?" "block" "ctx=${CTX_PCT}% >= ${CTX_PCT_LIMIT}%, subagent recommended"
@@ -426,13 +424,13 @@ PYEOF
         fi
     fi
     trace "?" "handoff-compliant" "labels ok, ctx=${CTX_PCT:-n/a}% rec=${RECOMMENDED:-none}"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # Escape hatch: legitimate mid-plan clarification question.
 if [[ "$Q0_QUESTION" == *"CLARIFICATION"* ]]; then
     trace "?" "clarification-escape" "CLARIFICATION token in question"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 trace "?" "block" "armed=true, required labels missing"

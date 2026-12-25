@@ -54,16 +54,13 @@ trace() {
         "${reason:+ | $reason}" >> "$TRACE_LOG" 2>/dev/null || true
 }
 
-# shellcheck disable=SC2089 # literal JSON constant, no expansions
-ALLOW='{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}'
 
 if [[ "${SUPERPOWERS_ROUTING_GUARD:-1}" == "0" ]]; then
     trace "?" "skip" "guard=0"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
-# shellcheck disable=SC2090 # $ALLOW is the literal JSON constant above
-trap 'trace "?" "error" "trap-ERR"; echo "$ALLOW"; exit 0' ERR
+trap 'trace "?" "error" "trap-ERR"; exit 0' ERR
 
 INPUT=$(cat)
 
@@ -80,7 +77,7 @@ INPUT=$(cat)
 FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.tool_input.model // ""), (.tool_input.subagent_type // ""), (.cwd // ""), (.transcript_path // ""), (.tool_input.effort // ""), (.session_id // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 { IFS= read -r TOOL_NAME; IFS= read -r AGENT_MODEL; IFS= read -r AGENT_TYPE; IFS= read -r CWD; IFS= read -r TRANSCRIPT_PATH; IFS= read -r CALL_EFFORT; IFS= read -r SESSION_ID; } <<< "$FIELDS" || true
 
-[[ "$TOOL_NAME" != "Agent" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; echo "$ALLOW"; exit 0; }
+[[ "$TOOL_NAME" != "Agent" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; exit 0; }
 
 # Custom agent types (subagent_type set and != "general-purpose") with an
 # explicit model param stay fully exempt - they have their own cost profiles
@@ -182,14 +179,14 @@ fi
 
 if [[ ! -f "$ROUTING_FILE" ]]; then
     trace "?" "skip" "no-routing-file"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # Parse routing file; fail-open if unparseable. Read on stdin: native Windows
 # jq cannot open a Git Bash path that holds brackets.
 ROUTING_JSON=$(jq '.' 2>/dev/null < "$ROUTING_FILE") || {
     trace "?" "skip" "routing-file-unparseable"
-    echo "$ALLOW"; exit 0
+    exit 0
 }
 
 # Effort enforcement is a separate, explicitly opted-in dial. Absent or false
@@ -278,12 +275,12 @@ fi
 # put a ~50-90ms tax (roughly 2x wall time, measured) on every Agent dispatch for
 # every model-routing user, including those who never opted into enforcement.
 if [[ -n "$MODEL_EXEMPT" && "$ENFORCE_EFFORT" != "true" ]]; then
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 [[ -z "$TRANSCRIPT_PATH" || ! -f "$TRANSCRIPT_PATH" ]] && {
     trace "?" "skip" "no-transcript"
-    echo "$ALLOW"; exit 0
+    exit 0
 }
 
 # The transcript is written late: a TaskUpdate in_progress and the Agent call
@@ -543,7 +540,7 @@ TIERS_DISPLAY="$TIERS_CSV"
 # No in_progress task, or none of them carries a tier or pin → allow.
 if [[ "$HAS_PIN" != "true" && -z "$TIERS_CSV" ]]; then
     trace "$TASK_ID" "pass" "no-tier-requirement"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # ---------------------------------------------------------------------------
@@ -659,7 +656,7 @@ fi
 # used to exit immediately at the top of the hook; it now lands here so the
 # effort check above still runs for these dispatches.
 if [[ -n "$MODEL_EXEMPT" ]]; then
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # Any in_progress task with a concrete model pin → defer entirely:
@@ -667,7 +664,7 @@ fi
 # the same dispatch from two gates would deadlock.
 if [[ "$HAS_PIN" == "true" ]]; then
     trace "$TASK_ID" "pass" "pin-owned-by-dispatch-validate"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 trace "$TASK_ID" "parsed" "tiers=$TIERS_DISPLAY"
@@ -686,7 +683,7 @@ for tier in ${TIER_ARR[@]+"${TIER_ARR[@]}"}; do
     # Any member resolving to "inherit" → no constraint at all.
     if [[ "$R" == "inherit" ]]; then
         trace "$TASK_ID" "pass" "tier-inherit tiers=$TIERS_DISPLAY"
-        echo "$ALLOW"; exit 0
+        exit 0
     fi
     DUP=""
     for m in ${ALLOWED[@]+"${ALLOWED[@]}"}; do
@@ -698,7 +695,7 @@ done
 # Every tier was unknown to the routing file → fail-open.
 if [[ ${#ALLOWED[@]} -eq 0 ]]; then
     trace "$TASK_ID" "pass" "unknown-tier-failopen tiers=$TIERS_DISPLAY"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 STANDARD_RESOLVED=$(printf '%s\n' "$ROUTING_JSON" | jq -r '.standard // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
@@ -706,7 +703,7 @@ STANDARD_RESOLVED=$(printf '%s\n' "$ROUTING_JSON" | jq -r '.standard // empty' 2
 # "standard" → "inherit" makes the reviewer member a wildcard: allow any.
 if [[ "$STANDARD_RESOLVED" == "inherit" ]]; then
     trace "$TASK_ID" "pass" "standard-inherit-wildcard tiers=$TIERS_DISPLAY"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 if [[ -n "$STANDARD_RESOLVED" ]]; then
@@ -722,7 +719,7 @@ if [[ -n "$AGENT_MODEL" ]]; then
     for m in "${ALLOWED[@]}"; do
         if [[ "$AGENT_MODEL" == "$m" ]]; then
             trace "$TASK_ID" "pass" "tier-match tiers=$TIERS_DISPLAY model=$AGENT_MODEL"
-            echo "$ALLOW"; exit 0
+            exit 0
         fi
     done
 fi
