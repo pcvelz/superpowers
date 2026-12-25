@@ -344,6 +344,47 @@ corrupt_cases() {
 }
 job corrupt_cases
 
+# --- task store: a blocker completed in the same message is invisible in the
+# transcript; the store file is the truth for status/blockedBy ---
+
+store_blockedby_cases() {
+    local sid="deadbeef12345678"
+    local dir="$WORK/tasks/session-deadbeef"
+    mkdir -p "$dir"
+    export SUPERPOWERS_TASKS_DIR="$WORK/tasks"
+    PAYLOAD='{"tool_name":"TaskUpdate","tool_input":{"taskId":"2","status":"in_progress"},"session_id":"deadbeef12345678"}'
+
+    # Transcript: task 1 in progress, task 2 blocked by 1.
+    { task string 1 "Task 1: spike" "x"; task string 2 "Task 2: build" "y";
+      update u1 '{"taskId":"2","addBlockedBy":["1"]}'; update u2 '{"taskId":"1","status":"in_progress"}'; } > "$WORK/bb.jsonl"
+
+    decide pre-task-blockedby-enforce.sh "$PAYLOAD" "$WORK/bb.jsonl"
+    check "case 3: no store → transcript rules, pending blocker blocks" 2
+    rm -rf "$WORK/tasks"
+
+    mkdir -p "$dir"
+    echo 'not json at all {{{' > "$dir/broken.json"
+    decide pre-task-blockedby-enforce.sh "$PAYLOAD" "$WORK/bb.jsonl"
+    check "case 5: broken store file → no error, transcript rules, blocks" 2
+    rm -f "$dir/broken.json"
+
+    printf '%s\n' '{"id":"1","subject":"Task 1: spike","status":"in_progress","blocks":[],"blockedBy":[]}' > "$dir/1.json"
+    decide pre-task-blockedby-enforce.sh "$PAYLOAD" "$WORK/bb.jsonl"
+    check "case 2: store says blocker still in progress → block" 2
+
+    printf '%s\n' '{"id":"1","subject":"Task 1: spike","status":"completed","blocks":[],"blockedBy":[]}' > "$dir/1.json"
+    decide pre-task-blockedby-enforce.sh "$PAYLOAD" "$WORK/bb.jsonl"
+    check "case 1: store says blocker completed → allow" 0
+
+    # Case 4: transcript knows no blocker; the store declares it.
+    { task string 1 "Task 1: spike" "x"; task string 2 "Task 2: build" "y"; } > "$WORK/bb2.jsonl"
+    printf '%s\n' '{"id":"1","subject":"Task 1: spike","status":"pending","blocks":[],"blockedBy":[]}' > "$dir/1.json"
+    printf '%s\n' '{"id":"2","subject":"Task 2: build","status":"pending","blocks":[],"blockedBy":["1"]}' > "$dir/2.json"
+    decide pre-task-blockedby-enforce.sh "$PAYLOAD" "$WORK/bb2.jsonl"
+    check "case 4: store-only blockedBy, blocker pending → block" 2
+}
+job store_blockedby_cases
+
 for i in "${!PIDS[@]}"; do
     wait "${PIDS[$i]}" || FAILED=1
     cat "$WORK/job$i/out"

@@ -41,6 +41,7 @@ trace() {
         "${reason:+ | $reason}" >> "$TRACE_LOG" 2>/dev/null || true
 }
 
+# shellcheck disable=SC2089 # literal JSON constant, no expansions
 ALLOW='{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}'
 
 if [[ "${SUPERPOWERS_BLOCKEDBY_GUARD:-1}" == "0" ]]; then
@@ -49,6 +50,7 @@ if [[ "${SUPERPOWERS_BLOCKEDBY_GUARD:-1}" == "0" ]]; then
 fi
 
 # Fail-open.
+# shellcheck disable=SC2090 # $ALLOW is the literal JSON constant above
 trap 'trace "?" "error" "trap-ERR"; echo "$ALLOW"; exit 0' ERR
 
 INPUT=$(cat)
@@ -65,11 +67,31 @@ TASK_ID=$(echo "$INPUT" | jq -r '.tool_input.taskId // empty' 2>/dev/null | tr -
 TRANSCRIPT_PATH=$(echo "$INPUT" | jq -r '.transcript_path // empty' 2>/dev/null | tr -d '\r')
 [[ -z "$TRANSCRIPT_PATH" || ! -f "$TRANSCRIPT_PATH" ]] && { trace "$TASK_ID" "skip" "no-transcript"; echo "$ALLOW"; exit 0; }
 
+# The task store (same convention as stop-wait-guard.sh) is already current
+# when this hook fires; the transcript lags behind — a blocker completed in
+# the same message as this call is invisible in the transcript. Same rule as
+# pre-agent-model-routing: a store file is the truth for its task id, here
+# for status and blockedBy. Only a plainly safe session id may become a path
+# component; anything else (e.g. "../..") skips the store.
+SESSION_ID=$(echo "$INPUT" | jq -r '.session_id // empty' 2>/dev/null | tr -d '\r')
+if [[ -z "$SESSION_ID" && -n "$TRANSCRIPT_PATH" ]]; then
+    SESSION_ID="${TRANSCRIPT_PATH##*/}"
+    SESSION_ID="${SESSION_ID%.jsonl}"
+fi
+TASKS_DIR=""
+TASKS_DIR_FULL=""
+if [[ -n "$SESSION_ID" && "$SESSION_ID" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    TASKS_BASE="${SUPERPOWERS_TASKS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/tasks}"
+    # Read both layouts: interactive sessions use session-<sid8>, headless the full id.
+    TASKS_DIR="$TASKS_BASE/session-${SESSION_ID:0:8}"
+    TASKS_DIR_FULL="$TASKS_BASE/$SESSION_ID"
+fi
+
 trace "$TASK_ID" "enter" "status=in_progress"
 
 # Walk the transcript: reconstruct {id → {subject, status, blockedBy}}.
 PY_SCAN='
-import json, re, sys
+import json, glob, os, re, sys
 
 path = sys.argv[1]
 target = str(sys.argv[2])
@@ -159,6 +181,33 @@ for line in lines:
             except (ValueError, TypeError):
                 pass
 
+# Merge the task store (folders handed in as argv[3:], session-<sid8> then
+# the full id; either may not exist): a store file is the truth for its
+# task id — status and blockedBy — so a blocker closed in the same message
+# as this call still counts as closed. Tasks without a file keep the
+# transcript; a broken file (unreadable, not an object, no "id") is skipped
+# — a broken store must never raise.
+store = {}
+for d in sys.argv[3:]:
+    if not d or not os.path.isdir(d):
+        continue
+    for fp in glob.glob(os.path.join(glob.escape(d), "*.json")):
+        try:
+            tk = json.load(open(fp, encoding="utf-8", errors="replace"))
+        except Exception:
+            continue
+        if not isinstance(tk, dict) or not tk.get("id"):
+            continue
+        store[str(tk["id"])] = tk
+
+for tid, tk in store.items():
+    t = get(tid)
+    if "status" in tk:
+        t["status"] = tk["status"]
+    bb = tk.get("blockedBy")
+    if isinstance(bb, list):
+        t["blockedBy"] = set(str(b) for b in bb)
+
 # Check target
 t = tasks.get(target, {})
 blockers = sorted(t.get("blockedBy") or [], key=lambda x: int(x) if x.isdigit() else 0)
@@ -180,7 +229,7 @@ print(json.dumps({
 }))
 '
 
-RESULT=$({ python3 -c "$PY_SCAN" "$TRANSCRIPT_PATH" "$TASK_ID" 2>/dev/null || echo "{}"; } | tr -d '\r')
+RESULT=$({ python3 -c "$PY_SCAN" "$TRANSCRIPT_PATH" "$TASK_ID" "$TASKS_DIR" "$TASKS_DIR_FULL" 2>/dev/null || echo "{}"; } | tr -d '\r')
 MISSING_COUNT=$(echo "$RESULT" | jq -r '.missing | length // 0' 2>/dev/null | tr -d '\r')
 ALL_BLOCKERS=$(echo "$RESULT" | jq -r '.all_blockers // [] | join(",")' 2>/dev/null | tr -d '\r')
 TARGET_SUBJECT=$(echo "$RESULT" | jq -r '.target_subject // "?"' 2>/dev/null | tr -d '\r')
