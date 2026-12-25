@@ -144,7 +144,11 @@ Read the plan once, note its context and Global Constraints. If the plan names a
 
 Before dispatching Task 1, read [references/preflight.md](references/preflight.md)
 and run the conflict scan it describes. Its table and rulings go in the
-ledger. Then `TaskCreate` a task per plan task with the full task text.
+ledger. Then call `TaskList`: plan tasks that exist already are used as they are,
+never created again. If there are none, recreate them from `<plan>.tasks.json`
+with their description unchanged (including the `json:metadata` fence), their
+`metadata` if the file has it, and `blockedBy`. Only when that file does not
+exist either, `TaskCreate` them from the plan text with the full task text.
 
 ## Dispatching with Metadata
 
@@ -248,7 +252,7 @@ and fix-round diffs need it.
   a pointer to that ledger entry in the dispatch.
 - Record the implementer's agent identity from the dispatch result —
   fix-loop rounds 1-3 resume this agent.
-- Never dispatch multiple implementation subagents in parallel (conflicts).
+- Never dispatch multiple implementation subagents in parallel (conflicts), except within the limits of Bounded Parallel Dispatch below.
 
 Template: [implementer-prompt.md](implementer-prompt.md)
 

@@ -89,6 +89,30 @@ else
     echo "  [PASS] No docs/plans/ in tracked files"
 fi
 
+# 7. Issue #57: SDD loads the plan's existing tasks before creating any, and
+#    the plan template carries the Interfaces block.
+echo "Test 7: SDD task loading order and Interfaces block..."
+SDD_SKILL="$REPO_ROOT/skills/subagent-driven-development/SKILL.md"
+WP_SKILL="$REPO_ROOT/skills/writing-plans/SKILL.md"
+ISSUE57_FAIL=0
+sdd_setup="$(awk '/^## Setup/{in_setup=1; next} /^## /{in_setup=0} in_setup{print}' "$SDD_SKILL")"
+first_taskcreate="$(printf '%s\n' "$sdd_setup" | grep -n 'TaskCreate' | head -1 | cut -d: -f1 || true)"
+first_tasklist="$(printf '%s\n' "$sdd_setup" | grep -n 'TaskList' | head -1 | cut -d: -f1 || true)"
+if [ -n "$first_tasklist" ] && { [ -z "$first_taskcreate" ] || [ "$first_tasklist" -lt "$first_taskcreate" ]; } \
+   && printf '%s\n' "$sdd_setup" | grep -q '.tasks.json'; then
+    echo "  [PASS] SDD Setup names TaskList before any TaskCreate and names .tasks.json"
+else
+    echo "  [FAIL] SDD Setup must name TaskList before any TaskCreate and name .tasks.json"
+    ISSUE57_FAIL=$((ISSUE57_FAIL + 1))
+fi
+if grep -q '\*\*Interfaces:\*\*' "$WP_SKILL"; then
+    echo "  [PASS] writing-plans task template has **Interfaces:**"
+else
+    echo "  [FAIL] writing-plans task template missing **Interfaces:**"
+    ISSUE57_FAIL=$((ISSUE57_FAIL + 1))
+fi
+FAILED=$((FAILED + ISSUE57_FAIL))
+
 # Summary
 echo ""
 if [ $FAILED -eq 0 ]; then
