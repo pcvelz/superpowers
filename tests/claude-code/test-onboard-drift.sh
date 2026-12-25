@@ -294,12 +294,12 @@ mkdir "$CASE_HOME/.claude/settings.json"
 run_start "$REPO_ROOT" "$BASH_BIN"
 assert_plain "settings file is a folder: plain output"
 
-if [ "$(id -u)" -eq 0 ]; then
-    echo "  [SKIP] unreadable settings file (running as root)"
+new_case settings-unreadable
+user_settings "$DEAD"
+chmod 000 "$CASE_HOME/.claude/settings.json"
+if [ -r "$CASE_HOME/.claude/settings.json" ]; then
+    echo "  [SKIP] unreadable settings file (root, or Windows, can still read it)"
 else
-    new_case settings-unreadable
-    user_settings "$DEAD"
-    chmod 000 "$CASE_HOME/.claude/settings.json"
     run_start "$REPO_ROOT" "$BASH_BIN"
     assert_plain "settings file unreadable: plain output"
 fi

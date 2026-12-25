@@ -75,10 +75,14 @@ print(json.dumps({"tool_name": sys.argv[1], "cwd": sys.argv[2],
 # Fixtures
 # ---------------------------------------------------------------------------
 
+# Init from inside the folder: Git Bash on Windows does not translate an
+# argument that holds brackets, so git would create the repo somewhere else.
+init_repo() { (cd "$1" && git init -q); }
+
 # Space and brackets on purpose.
 REPO="$WORK/my repo [x]"
 mkdir -p "$REPO/docs/superpowers" "$REPO/frontend/src" "$REPO/.claude/agents"
-git init -q "$REPO"
+init_repo "$REPO"
 echo '{"mechanical":"haiku","standard":"sonnet","frontier":"opus"}' > "$REPO/docs/superpowers/model-routing.json"
 echo '{"commitStrategy":"at-end"}' > "$REPO/docs/superpowers/workflow.json"
 printf -- '---\nname: pinned\nmodel: opus\n---\nPinned agent.\n' > "$REPO/.claude/agents/pinned.md"
@@ -94,13 +98,13 @@ cp "$REPO/docs/superpowers/model-routing.json" "$WORK/norepo/docs/superpowers/"
 
 NESTED="$REPO/vendor/nested"
 mkdir -p "$NESTED/docs/superpowers"
-git init -q "$NESTED"
+init_repo "$NESTED"
 echo '{"commitStrategy":"per-task"}' > "$NESTED/docs/superpowers/workflow.json"
 
 # A folder named like a settings file, below a repo root that holds the real one.
 SHADOW="$WORK/shadow"
 mkdir -p "$SHADOW/docs/superpowers" "$SHADOW/frontend/docs/superpowers/model-routing.json"
-git init -q "$SHADOW"
+init_repo "$SHADOW"
 cp "$REPO/docs/superpowers/model-routing.json" "$SHADOW/docs/superpowers/"
 
 # Two candidates inside one repo: billing has its own file, search does not.
@@ -110,7 +114,7 @@ echo '{"commitStrategy":"per-task"}' > "$REPO/services/billing/docs/superpowers/
 # A second repo that disagrees with the first one.
 OTHER="$WORK/other"
 mkdir -p "$OTHER/docs/superpowers"
-git init -q "$OTHER"
+init_repo "$OTHER"
 echo '{"commitStrategy":"per-task"}' > "$OTHER/docs/superpowers/workflow.json"
 
 USERHOME="$WORK/userhome"

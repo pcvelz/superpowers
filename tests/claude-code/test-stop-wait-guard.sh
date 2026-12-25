@@ -174,8 +174,12 @@ fi
 layout "$WORK/non-object" "session-e0a6df14:empty" "$SID:filled"
 echo '[]' > "$WORK/non-object/session-e0a6df14/1.json"
 assert "non-object task JSON is skipped -> BLOCK" "2" "$(run_hook "$WORK/armed-wait.jsonl" false SUPERPOWERS_TASKS_DIR="$WORK/non-object")"
-layout "$WORK/glob[1]" "$SID:filled"
-assert "glob characters in base path -> BLOCK" "2" "$(run_hook "$WORK/armed-wait.jsonl" false SUPERPOWERS_TASKS_DIR="$WORK/glob[1]")"
+# Git Bash on Windows does not translate a /tmp path with brackets for python.
+# Claude Code itself passes C:\ paths there, which need no translation.
+glob_base="$WORK/glob[1]"
+layout "$glob_base" "$SID:filled"
+if command -v cygpath >/dev/null 2>&1; then glob_base="$(cygpath -m "$glob_base")"; fi
+assert "glob characters in base path -> BLOCK" "2" "$(run_hook "$WORK/armed-wait.jsonl" false SUPERPOWERS_TASKS_DIR="$glob_base")"
 layout "$WORK/config/tasks"       "$SID:filled"
 layout "$WORK/home/.claude/tasks" "$SID:filled"
 assert "CLAUDE_CONFIG_DIR -> BLOCK" "2" "$(run_hook "$WORK/armed-wait.jsonl" false -u SUPERPOWERS_TASKS_DIR CLAUDE_CONFIG_DIR="$WORK/config" HOME="$WORK/neither")"

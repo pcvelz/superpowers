@@ -560,8 +560,13 @@ assert "enforcement off and a passed model: exempt without reading the definitio
 mkdir -p "$WORK/project-noenforce/.claude/agents"
 printf -- '---\r\nname: worker-crlf-project\r\nmodel: opus\r\n---\r\n' > "$WORK/project-noenforce/.claude/agents/worker-crlf-project.md"
 rc=$(dispatch '{"subagent_type":"worker-crlf-project","prompt":"go"}' "$WORK/project-noenforce")
-assert "CRLF definition is read but pins nothing, so no model to check" "0" "$rc"
-assert_trace_contains "the CRLF pin resolved empty" "custom-agent-type-unresolved"
+# awk under Git Bash on Windows drops the CR, so there the pin is found.
+if [[ -n "$(printf -- '---\r\n' | awk '/^---$/')" ]]; then
+    assert "CRLF definition: this awk drops the CR, so its model pin counts" "2" "$rc"
+else
+    assert "CRLF definition is read but pins nothing, so no model to check" "0" "$rc"
+    assert_trace_contains "the CRLF pin resolved empty" "custom-agent-type-unresolved"
+fi
 echo ""
 
 echo "=== Summary: $FAILED failure(s) ==="

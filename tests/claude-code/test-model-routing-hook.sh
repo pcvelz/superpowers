@@ -660,7 +660,12 @@ printf -- '---\r\nname: crlf-agent\r\nmodel: opus\r\n---\r\n\r\nCRLF body.\r\n' 
 INPUT=$(printf '{"tool_name":"Agent","tool_input":{"subagent_type":"crlf-agent","prompt":"go"},"transcript_path":"%s","cwd":"%s"}' \
     "$WORK/tier-mechanical.jsonl" "$WORK/project")
 rc=$(run_hook "$INPUT")
-assert "CRLF fences never match /^---$/ → exempt/allow" "0" "$rc"
+# awk under Git Bash on Windows drops the CR, so there the pin is found.
+if [[ -n "$(printf -- '---\r\n' | awk '/^---$/')" ]]; then
+    assert "CRLF fences: this awk drops the CR, so the pin is honored" "2" "$rc"
+else
+    assert "CRLF fences never match /^---$/ → exempt/allow" "0" "$rc"
+fi
 echo ""
 
 echo "Test 33j: trailing YAML comment on model line - stripped, pin honored"
