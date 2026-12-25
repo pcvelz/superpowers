@@ -120,6 +120,12 @@ If the plan schedules questions for the user (a DECIDE list, an AskUserQuestion 
 - Modify: `exact/path/to/existing.py`
 - Test: `tests/exact/path/to/test.py`
 
+**Interfaces:** [only when this task consumes something an earlier task produces, or produces something a later task consumes]
+- Consumes: [what this task uses from earlier tasks — exact signatures]
+- Produces: [what later tasks rely on — exact function names, parameter
+  and return types. A task's implementer sees only their own task; this
+  block is how they learn the names and types neighboring tasks use.]
+
 **Acceptance Criteria:**
 - [ ] [Concrete, testable criterion]
 - [ ] [Another criterion]
