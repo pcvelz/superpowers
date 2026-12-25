@@ -139,13 +139,13 @@ Tests passing (<N> tests, 0 failures)
 Ready to implement <feature-name>
 ```
 
-## Step 4: Exit the Worktree (when done)
+## Step 4: Exit the Worktree (only when asked)
 
-When feature work is finished, use the native `ExitWorktree` tool — the counterpart to `EnterWorktree` — to clean up. It can remove the worktree, or keep it / discard changes, and unwinds the harness state cleanly.
+Cleanup after finished work belongs to superpowers-extended-cc:finishing-a-development-branch, not to this step.
 
-Prefer this over `git worktree remove`. Reaching for git here leaves the same phantom state your harness can't see or manage that you avoided at create time.
+When your human partner asks to leave the worktree, and this session entered it with `EnterWorktree`, use the native `ExitWorktree` tool, its counterpart. It can remove the worktree, or keep it / discard changes, and unwinds the harness state cleanly. For such a worktree, prefer it over `git worktree remove`: reaching for git leaves the same phantom state your harness can't see or manage that you avoided at create time.
 
-Only fall back to `git worktree remove` if you have no native exit tool available.
+`ExitWorktree` does nothing for a worktree that another session or `git worktree add` created.
 
 ## Quick Reference
 
@@ -163,7 +163,8 @@ Only fall back to `git worktree remove` if you have no native exit tool availabl
 | Permission error on create | Sandbox fallback, work in place |
 | Tests fail during baseline | Report failures + ask |
 | No package.json/Cargo.toml | Skip dependency install |
-| Feature work done, cleaning up | Use native `ExitWorktree` (Step 4) |
+| Asked to leave a worktree this session entered | Use native `ExitWorktree` (Step 4) |
+| Feature work done, cleaning up | Use finishing-a-development-branch |
 
 ## Common Rationalizations
 

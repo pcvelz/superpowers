@@ -63,7 +63,7 @@ One-line intro: Claude Code 2.1.233 and newer ship without the task tools on cur
 
 ## Feature 2: Subagent Model Routing
 
-One-line intro for the user before asking: plan execution dispatches an implementer plus reviewers per task, and by default they all inherit the session model — on frontier-priced sessions (Opus, Fable) that multiplies the most expensive model across routine tasks. Full explanation: README.md → "Subagent Model Routing — Optional Flow".
+One-line intro for the user before asking: plan execution dispatches an implementer plus reviewers per task, and by default they all inherit the session model — on frontier-priced sessions (Opus, Fable) that multiplies the most expensive model across routine tasks. Full explanation: README.md → "Subagent Model Routing (optional)".
 
 ```yaml
 AskUserQuestion:
@@ -177,7 +177,7 @@ After writing the file, tell the user: the plugin's routing gates activate immed
 
 ## Feature 3: User-Thrown Gate Enforcement Hooks
 
-One-line intro: when the user asks for a verification gate ("make sure X works before proceeding"), opt-in hooks force re-validation with captured evidence when such a task is closed — without them, gate tags are inert metadata. Full explanation: README.md → "User-Thrown Gate Enforcement — Optional Flow".
+One-line intro: when the user asks for a verification gate ("make sure X works before proceeding"), opt-in hooks force re-validation with captured evidence when such a task is closed — without them, gate tags are inert metadata. Full explanation: README.md → "User Gate Enforcement (optional)".
 
 ```yaml
 AskUserQuestion:

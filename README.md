@@ -240,7 +240,7 @@ Watch the trace log while a tagged task closes: `tail -F /tmp/claude-hooks/user-
 
 *Full design: [`docs/model-routing-flow.md`](docs/model-routing-flow.md). This section is the short version.*
 
-This flow addresses a cost problem that got worse with the most expensive models (Opus, Fable). `subagent-driven-development` starts three subagents per task, an implementer and two reviewers, plus more for fixes. By default every one of them runs on the session model. On a top-tier session, a ten-task plan means more than thirty top-tier subagents, while a cheaper model could do most of that work when the plan is written well. Prompt caching does not help here: it makes input cheaper, but most of the cost is the output each subagent writes. Routing lowers the price per token of those subagents. It does not set token budgets or spending limits.
+This flow addresses a cost problem that got worse with the most expensive models (Opus, Fable). `subagent-driven-development` starts two subagents per task, an implementer and a reviewer, plus more for fixes. By default every one of them runs on the session model. On a top-tier session, a ten-task plan means more than twenty top-tier subagents, while a cheaper model could do most of that work when the plan is written well. Prompt caching does not help here: it makes input cheaper, but most of the cost is the output each subagent writes. Routing lowers the price per token of those subagents. It does not set token budgets or spending limits.
 
 **The whole flow is opt-in, with a single switch: `docs/superpowers/model-routing.json` in your project.** The hooks come with the plugin but do nothing until that file exists; without it, the plugin behaves exactly as without routing. There are no settings to edit and no hooks to register.
 
@@ -286,7 +286,7 @@ Create `docs/superpowers/model-routing.json` in your project:
 
 ### Role assignments when routing is on
 
-Implementers, and the subagents sent to fix their work, run at their task's tier. The spec and code-quality reviewers run at `standard`: checking work against written criteria does not need the top model, and reviews write a lot of output, which is the expensive part. The final review of the whole plan runs after every task is done. No task is in progress then, so the dispatch gate does not apply, and it should run on the session model: one top-tier review per plan. When an implementer reports BLOCKED and needs more reasoning, move the task one tier up and write that change into its metadata. Never move a task down without saying so.
+Implementers, and the subagents sent to fix their work, run at their task's tier. The task reviewers run at `standard`: checking work against written criteria does not need the top model, and reviews write a lot of output, which is the expensive part. The final review of the whole plan runs after every task is done. No task is in progress then, so the dispatch gate does not apply, and it should run on the most capable available model, named explicitly: one top-tier review per plan. When an implementer reports BLOCKED and needs more reasoning, move the task one tier up and write that change into its metadata. Never move a task down without saying so.
 
 ## Workflow Configuration (optional)
 
@@ -592,13 +592,13 @@ See the header of `hooks/examples/post-agent-return-validate.sh` for the metadat
 
 ### Hook trace log
 
-All three user-gate hooks (post-complete revalidate, stop revalidate, pre-blockedby enforce) write one-line decision traces to `/tmp/claude-hooks/user-gate-trace.log` (override via `SUPERPOWERS_USERGATE_TRACE_LOG`). Tail during development with:
+Five of the optional hooks (post-complete revalidate, stop revalidate, pre-blockedby enforce, dispatch validate, return validate) and the gates that ship with the plugin write one-line decision traces to `/tmp/claude-hooks/user-gate-trace.log` (override via `SUPERPOWERS_USERGATE_TRACE_LOG`). Tail during development with:
 
 ```
 tail -F /tmp/claude-hooks/user-gate-trace.log
 ```
 
-Each line is pipe-separated: `TIMESTAMP | hook-name | task=N | event | reason`. Events include `enter`, `skip`, `parsed`, `scanned`, `pass`, `block`, `error`. Skip reasons identify the short-circuit (e.g. `tool=Bash`, `status=pending`, `superpowers-active`, `guard=0`). This is the fastest way to see why a hook did or did not fire on a specific task.
+Each line is pipe-separated: `TIMESTAMP | hook-name | task=N | event | reason`. Events include `enter`, `skip`, `parsed`, `scanned`, `pass`, `block`, `error`. Skip reasons identify the short-circuit (e.g. `tool=Bash`, `status=pending`, `no-routing-file`, `guard=0`). This is the fastest way to see why a hook did or did not fire on a specific task.
 
 ### Block Low-Context Stop Excuses
 
