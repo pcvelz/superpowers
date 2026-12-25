@@ -69,7 +69,7 @@ Key principle: TDD cycles happen WITHIN tasks, not as separate tasks. A task is 
 ```markdown
 # [Feature Name] Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers-extended-cc:subagent-driven-development (recommended) or superpowers-extended-cc:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers-extended-cc:subagent-driven-development or superpowers-extended-cc:executing-plans, whichever was chosen at the handoff, to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** [One sentence describing what this builds]
 
@@ -255,7 +255,7 @@ Invoke the Skill tool: `superpowers-extended-cc:subagent-driven-development`
 First call `ListAgents` once: its opening line (`This session is <name> [ref]`) states the name other sessions use to reach this one. Then output exactly this, placeholders filled in. The `>` quote is part of the output. Print nothing else.
 
 ```markdown
-Paste this into a NEW session opened in the worktree:
+Paste this into a NEW session opened in this project:
 
 > /superpowers-extended-cc:subagent-driven-development <plan path> - the plan author session "<this session's name from ListAgents, without its [ref]>" is still running; on any ambiguity or design question, find it with ListAgents and ask it via SendMessage before guessing.
 ```
