@@ -73,7 +73,10 @@ last_text = ""
 assistant_texts = []  # (line_idx, text)
 
 try:
-    with open(path) as f:
+    # errors="replace": one bad byte must harm only its own line, never
+    # poison the whole read (a text-mode UnicodeDecodeError would fail-open
+    # the hook for the rest of the session).
+    with open(path, encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
 except Exception:
     print(json.dumps({"blocked_gates": [], "last_text": "", "proofs": []}))

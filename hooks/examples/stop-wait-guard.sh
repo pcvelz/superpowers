@@ -99,6 +99,14 @@ TASKS_DIR_FULL="$TASKS_BASE/$SESSION_ID"
 REPORT=$(python3 - "$TRANSCRIPT_PATH" "$TASKS_DIR" "$TASKS_DIR_FULL" <<'PYEOF'
 import json, sys, re, glob, os
 
+# Raw transcript text (sentence quote, task subjects) is printed below; on a
+# non-UTF-8 stdout (native Windows Python) an unencodable character must be
+# replaced, not crash the hook.
+try:
+    sys.stdout.reconfigure(errors="replace")
+except Exception:
+    pass
+
 path, tasks_dirs = sys.argv[1], sys.argv[2:]
 
 WAIT = re.compile(
@@ -173,7 +181,7 @@ sentence = re.sub(r"\s+", " ", text[start:end]).strip()[:240]
 tasks = []
 for fp in [p for d in tasks_dirs for p in sorted(glob.glob(os.path.join(glob.escape(d), "*.json")))]:
     try:
-        tk = json.load(open(fp))
+        tk = json.load(open(fp, encoding="utf-8", errors="replace"))
     except Exception:
         continue
     if isinstance(tk, dict) and tk.get("status") == "in_progress":

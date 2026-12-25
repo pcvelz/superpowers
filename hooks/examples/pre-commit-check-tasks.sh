@@ -34,7 +34,9 @@ OPEN_TASKS=$({ python3 -c "
 import json, sys
 tasks = {}
 next_id = 1
-for line in open(sys.argv[1]):
+# errors=replace: one bad byte must harm only its own line, never poison the
+# whole read (a text-mode UnicodeDecodeError would fail-open the hook).
+for line in open(sys.argv[1], encoding='utf-8', errors='replace'):
     try: entry = json.loads(line)
     except: continue
     if entry.get('type') != 'assistant': continue

@@ -295,6 +295,55 @@ EOF
 }
 job store_dispatch_cases
 
+# --- text-mode transcript reads: one bad byte must not switch a hook off ---
+
+decide_c() { # like decide, but as a native-Windows-locale stand-in
+    local rc
+    mkdir -p "$WORK/home"
+    jq -c --arg p "$3" '. + {transcript_path:$p}' <<<"$2" \
+        | env HOME="$WORK/home" PYTHONUTF8=0 LC_ALL=C bash "$HOOKS/$1" >/dev/null 2>"$WORK/stderr"
+    rc=$?
+    DECISION="$rc $(cat "$WORK/stderr")"
+}
+
+corrupt_cases() {
+    local report_payload
+    report_payload=$(jq -nc --arg p 'Measure baseline vs new' --arg t 'Looks great!' \
+        '{tool_name:"Agent",tool_input:{},tool_response:{status:"completed",prompt:$p,content:[{type:"text",text:$t}]}}')
+
+    # $1=label $2=hook $3=payload $4=transcript $5=expected(blocking) exit
+    corrupt() {
+        decide "$2" "$3" "$4"; check "$1 (clean transcript)" "$5"
+        { printf '\xff\xfe corrupt line\n'; cat "$4"; } > "$WORK/corrupt.jsonl"
+        decide "$2" "$3" "$WORK/corrupt.jsonl"; check "$1 (raw bad bytes first)" "$5"
+        { printf 'curly \xe2\x80\x99 quote line\n'; cat "$4"; } > "$WORK/curly.jsonl"
+        decide_c "$2" "$3" "$WORK/curly.jsonl"; check "$1 (curly quote, LC_ALL=C)" "$5"
+    }
+
+    CLOSE_PRE='{"tool_name":"TaskUpdate","tool_input":{"taskId":"2","status":"completed"},"hook_event_name":"PreToolUse"}'
+    gate_open string > "$WORK/c1.jsonl"
+    corrupt "post-task-complete-revalidate blocks" post-task-complete-revalidate.sh "$CLOSE_PRE" "$WORK/c1.jsonl" 2
+
+    gate_closed string > "$WORK/c2.jsonl"
+    corrupt "stop-revalidate-user-gates blocks" stop-revalidate-user-gates.sh '{}' "$WORK/c2.jsonl" 2
+
+    dispatch string > "$WORK/c3.jsonl"
+    corrupt "pre-agent-task-dispatch-validate blocks" pre-agent-task-dispatch-validate.sh \
+        '{"tool_name":"Agent","tool_input":{"model":"opus","prompt":"go"}}' "$WORK/c3.jsonl" 2
+
+    abcompare string > "$WORK/c4.jsonl"
+    corrupt "post-agent-return-validate blocks" post-agent-return-validate.sh "$report_payload" "$WORK/c4.jsonl" 2
+
+    { task string 1 "Task 1: spike" "x"; task string 2 "Task 2: build" "y";
+      update u1 '{"taskId":"2","addBlockedBy":["1"]}'; update u2 '{"taskId":"1","status":"pending"}'; } > "$WORK/c5.jsonl"
+    corrupt "pre-task-blockedby-enforce blocks" pre-task-blockedby-enforce.sh \
+        '{"tool_name":"TaskUpdate","tool_input":{"taskId":"2","status":"in_progress"}}' "$WORK/c5.jsonl" 2
+
+    text 'We should stop now: the context is full.' > "$WORK/c6.jsonl"
+    corrupt "stop-deflection-guard blocks" stop-deflection-guard.sh '{}' "$WORK/c6.jsonl" 2
+}
+job corrupt_cases
+
 for i in "${!PIDS[@]}"; do
     wait "${PIDS[$i]}" || FAILED=1
     cat "$WORK/job$i/out"
