@@ -13,6 +13,8 @@ set -euo pipefail
 # No command substitution or pipe runs in this script: each one forks, and a
 # fork costs tens of milliseconds under Git Bash on Windows. The paths stay
 # relative to the current directory, which is all the file read below needs.
+# This holds for people without a config file and without a trigger for the
+# onboard drift check further down; only those two cases start child processes.
 case "$0" in
   */*|*\\*) SCRIPT_DIR="${0%[/\\]*}" ;;
   *) SCRIPT_DIR="." ;;
@@ -170,6 +172,35 @@ if [ -f "$workflow_file" ]; then
     fi
 fi
 
+# Onboard drift check: run only for people with auto-update on for this
+# marketplace, or with the old settings entry for the check still in place.
+# read_settings FILE sets settings_content; empty unless FILE is a readable
+# regular file.
+read_settings() {
+    settings_content=""
+    if [ -f "$1" ] && [ -r "$1" ]; then
+        IFS= read -r -d '' settings_content 2>/dev/null < "$1" || true
+    fi
+}
+dead_entry='CLAUDE_PLUGIN_ROOT}/hooks/check-onboard-drift'
+auto_update_re='"superpowers-extended-cc-marketplace"[[:space:]]*:[[:space:]]*\{([^{}]|\{[^{}]*\})*"autoUpdate"[[:space:]]*:[[:space:]]*true'
+onboard_due=""
+onboard_message=""
+read_settings "${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/settings.json"
+if [[ $settings_content == *"$dead_entry"* ]] || [[ $settings_content =~ $auto_update_re ]]; then
+    onboard_due=1
+elif find_project_path .claude/settings.json; then
+    read_settings "$project_path"
+    if [[ $settings_content =~ $auto_update_re ]]; then onboard_due=1; fi
+fi
+if [ -n "$onboard_due" ]; then
+    # A failing check is dropped whole, so half a line never gets through.
+    onboard_message=$("${BASH:-sh}" "$SCRIPT_DIR/check-onboard-drift" </dev/null 2>/dev/null) || onboard_message=""
+    if [ -n "$onboard_message" ]; then
+        onboard_message=$'\n\n'"$onboard_message"
+    fi
+fi
+
 # Read using-superpowers content with the read builtin (no cat, for the same
 # PATH-independence reason, and no $(< file) subshell). read returns 1 at end
 # of file, hence || true; the loop drops trailing newlines as $(< file) did.
@@ -200,8 +231,10 @@ escape_for_json "$routing_message"
 routing_escaped="$using_superpowers_escaped"
 escape_for_json "$workflow_message"
 workflow_escaped="$using_superpowers_escaped"
+escape_for_json "$onboard_message"
+onboard_escaped="$using_superpowers_escaped"
 escape_for_json "$using_superpowers_content"
-session_context="<EXTREMELY_IMPORTANT>\nYou have superpowers.\n\n**Below is the full content of your 'superpowers-extended-cc:using-superpowers' skill - your introduction to using skills. For all other skills, use the 'Skill' tool:**\n\n${using_superpowers_escaped}\n\n${routing_escaped}${workflow_escaped}\n</EXTREMELY_IMPORTANT>"
+session_context="<EXTREMELY_IMPORTANT>\nYou have superpowers.\n\n**Below is the full content of your 'superpowers-extended-cc:using-superpowers' skill - your introduction to using skills. For all other skills, use the 'Skill' tool:**\n\n${using_superpowers_escaped}\n\n${routing_escaped}${workflow_escaped}${onboard_escaped}\n</EXTREMELY_IMPORTANT>"
 
 # Output context injection as JSON.
 # Cursor hooks expect additional_context (snake_case).

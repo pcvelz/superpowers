@@ -41,6 +41,7 @@ SUITES=(
     test-handoff-guard.sh
     test-hooks-json-shell.sh
     test-model-routing-hook.sh
+    test-onboard-drift.sh
     test-pre-commit-check-tasks.sh
     test-project-lookup.sh
     test-run-hook-posix-sh.sh
