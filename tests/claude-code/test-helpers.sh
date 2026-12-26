@@ -5,6 +5,9 @@
 # does the same): never inherit the machine's default from ~/.claude/settings.json.
 export ANTHROPIC_MODEL="${ANTHROPIC_MODEL:-sonnet}"
 
+# Only a test file may opt in (see run_claude): drop anything the caller exported.
+unset PLUGIN_UNDER_TEST PLUGIN_DEBUG_FILE
+
 # Run Claude Code with a prompt and capture output
 # Usage: run_claude "prompt text" [timeout_seconds] [allowed_tools]
 run_claude() {
@@ -17,6 +20,15 @@ run_claude() {
     local cmd=(claude -p "$prompt")
     if [ -n "$allowed_tools" ]; then
         cmd+=(--allowed-tools="$allowed_tools")
+    fi
+    # Opt-in: load the plugin from this tree and skip the machine's user
+    # settings (their hooks and their installed copy of the plugin). --add-dir
+    # keeps the skill's own files readable without the user's permission rules.
+    if [ -n "${PLUGIN_UNDER_TEST:-}" ]; then
+        cmd+=(--plugin-dir "$PLUGIN_UNDER_TEST" --setting-sources project --add-dir "$PLUGIN_UNDER_TEST")
+        if [ -n "${PLUGIN_DEBUG_FILE:-}" ]; then
+            cmd+=(--debug-file "$PLUGIN_DEBUG_FILE")
+        fi
     fi
 
     # Run Claude in headless mode with timeout

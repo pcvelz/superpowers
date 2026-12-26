@@ -23,22 +23,33 @@
 set -uo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-cd "$SCRIPT_DIR"
+cd "$SCRIPT_DIR" || exit 1
+
+# A session's own project and config folders must not leak into the suites.
+unset CLAUDE_PROJECT_DIR CLAUDE_CONFIG_DIR
 
 QUIET=false
 [[ "${1:-}" == "--quiet" ]] && QUIET=true
 
 # Per-file budget. The slowest suite here takes ~5s; 60s is pure headroom so a
 # genuinely hung suite fails the gate instead of wedging the commit forever.
-TIMEOUT_SECS=60
+# CI raises it: starting a process on Windows is many times slower.
+TIMEOUT_SECS="${HOOK_TEST_TIMEOUT:-60}"
 
 SUITES=(
     test-effort-routing-hook.sh
+    test-example-hooks-task-ids.sh
     test-handoff-guard.sh
     test-hooks-json-shell.sh
+    test-hooks-silence.sh
     test-model-routing-hook.sh
+    test-onboard-drift.sh
+    test-pre-commit-check-tasks.sh
+    test-project-lookup.sh
+    test-run-hook-posix-sh.sh
     test-taskcreate-tier-hook.sh
     test-taskcreate-commit-strategy-hook.sh
+    test-uncommitted-work.sh
     test-user-gate-hooks.sh
     test-stop-wait-guard.sh
 )

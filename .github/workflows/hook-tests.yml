@@ -1,0 +1,114 @@
+name: hook tests
+
+on:
+  push:
+    branches: [main, dev]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  test:
+    name: ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    # Windows has never been tested: report its result without blocking.
+    continue-on-error: ${{ matrix.os == 'windows-latest' }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install zsh and strace if missing (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          missing=()
+          for tool in zsh strace; do
+            command -v "$tool" >/dev/null 2>&1 || missing+=("$tool")
+          done
+          if [[ ${#missing[@]} -ne 0 ]]; then
+            sudo apt-get update
+            sudo apt-get install -y "${missing[@]}"
+          fi
+
+      - name: Provide python3 if missing (Windows)
+        if: runner.os == 'Windows'
+        run: |
+          if ! python3 -c 'pass' >/dev/null 2>&1; then
+            dir="$(cygpath -u "$RUNNER_TEMP")/python3-shim"
+            mkdir -p "$dir"
+            printf '#!/usr/bin/env bash\nexec "%s" "$@"\n' "$(command -v python)" > "$dir/python3"
+            chmod +x "$dir/python3"
+            cygpath -w "$dir" >> "$GITHUB_PATH"
+          fi
+
+      - name: Hook suites
+        env:
+          HOOK_TEST_TIMEOUT: 240
+        run: |
+          rc=0
+          bash tests/claude-code/run-hook-tests.sh || rc=$?
+          # The runner only names the log of a failed suite, so print the
+          # failed checks of every log, then the end of each log.
+          if [[ $rc -ne 0 ]]; then
+            grep -F -A 1 '[FAIL]' /tmp/superpowers-hook-test-*.log || true
+            tail -n 40 /tmp/superpowers-hook-test-*.log
+          fi
+          exit "$rc"
+
+      - name: Session-start suite
+        if: ${{ !cancelled() }}
+        run: bash tests/hooks/test-session-start.sh
+
+      - name: run-hook.cmd suite (Windows)
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: bash tests/hooks/test-run-hook-cmd-windows.sh
+
+      - name: Other deterministic suites
+        if: ${{ !cancelled() }}
+        run: |
+          failed=()
+          for suite in \
+            tests/claude-code/test-effort-enforcement-e2e.sh \
+            tests/claude-code/test-executing-plans-scripts.sh \
+            tests/claude-code/test-fork-validation.sh \
+            tests/claude-code/test-sdd-workspace.sh \
+            tests/claude-code/test-worktree-path-policy.sh \
+            tests/diagnosing-superpowers/test-skill-structure.sh \
+            tests/sdd-helper-paths/test-sdd-helper-paths.sh \
+            tests/shell-lint/test-lint-shell.sh \
+            tests/skill-layout/test-no-dev-files-in-skills.sh \
+            tests/systematic-debugging/test-find-polluter.sh
+          do
+            echo "::group::$suite"
+            bash "$suite" || failed+=("$suite")
+            echo "::endgroup::"
+          done
+          if [[ ${#failed[@]} -ne 0 ]]; then
+            printf 'FAILED: %s\n' "${failed[@]}"
+            exit 1
+          fi
+
+      - name: Brainstorm server suite
+        if: ${{ !cancelled() }}
+        working-directory: tests/brainstorm-server
+        run: |
+          npm ci --ignore-scripts
+          npm test
+
+      - name: Brainstorm server Windows lifecycle suite
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        run: bash tests/brainstorm-server/windows-lifecycle.test.sh

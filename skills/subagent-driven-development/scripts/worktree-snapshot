@@ -1,0 +1,42 @@
+#!/usr/bin/env bash
+# Print the id of a git tree holding the working tree as it is now, to mark
+# where uncommitted work starts (BASE) or to package it (review-package
+# --uncommitted).
+#
+# A tree built through a temporary index, because it includes new files (not
+# ignored ones) while the real index, HEAD and every branch stay untouched.
+#
+# Usage: worktree-snapshot [-C DIR]
+# The repository is the one sdd-repo names; -C DIR runs as if started in DIR,
+# as in sdd-workspace.
+set -euo pipefail
+
+here=$(cd "$(dirname "$0")" && pwd)
+if [ "${1:-}" = "-C" ]; then
+  [ -d "${2:-}" ] || { echo "bad -C directory: ${2:-}" >&2; exit 2; }
+  cd "$2"
+  shift 2
+fi
+
+if [ $# -ne 0 ]; then
+  echo "usage: worktree-snapshot [-C DIR]" >&2
+  exit 2
+fi
+
+# Invoke via bash rather than direct exec: some extractors (Python zipfile)
+# strip Unix exec bits when unpacking marketplace packages (#2040).
+repo=$("${BASH:-bash}" "$here/sdd-repo" --with-commit)
+cd "$repo"
+
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+# -p keeps the index's timestamp: git rereads a file changed in the second the
+# index was written only while the index is no newer than that file.
+index=$(git rev-parse --git-path index)
+if [ -f "$index" ]; then cp -p "$index" "$tmp/index"; fi
+export GIT_INDEX_FILE="$tmp/index"
+
+# Line-ending warnings are noise here; show git's messages only on failure.
+git add -A 2>"$tmp/add-errors" || { rc=$?; cat "$tmp/add-errors" >&2; exit "$rc"; }
+git write-tree

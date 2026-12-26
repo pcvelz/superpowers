@@ -26,65 +26,80 @@ trace() {
         "${reason:+ | $reason}" >> "$TRACE_LOG" 2>/dev/null || true
 }
 
-ALLOW='{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}'
-
 # 1. Kill switch.
 if [[ "${SUPERPOWERS_WORKFLOW_GUARD:-1}" == "0" ]]; then
     trace "?" "skip" "guard=0"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
-trap 'trace "?" "error" "trap-ERR"; echo "$ALLOW"; exit 0' ERR
+trap 'trace "?" "error" "trap-ERR"; exit 0' ERR
 
 INPUT=$(cat)
 
 # 2. Only applies to TaskCreate. Same one-jq-pass field extraction as
 #    pre-taskcreate-model-tier (see that hook for the \x01/CRLF rationale).
-FIELDS=$(echo "$INPUT" | jq -r '[(.tool_name // ""), (.cwd // ""), (.tool_input.subject // "?")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+# printf, not echo: where echo expands backslash escapes (POSIX-mode bash on
+# macOS, xpg_echo) a JSON "\n" turns into a raw newline and jq fails (#48).
+FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.cwd // ""), (.tool_input.subject // "?")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 { IFS= read -r TOOL_NAME; IFS= read -r CWD; IFS= read -r SUBJECT; } <<< "$FIELDS" || true
 
-[[ "$TOOL_NAME" != "TaskCreate" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; echo "$ALLOW"; exit 0; }
+[[ "$TOOL_NAME" != "TaskCreate" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; exit 0; }
 
 # 3. Locate workflow file: project first, then user-level default. First found
 #    wins entirely, no merging - same lookup as session-start and the routing
 #    gate.
 CWD="${CWD:-$PWD}"
-WORKFLOW_FILE="$CWD/docs/superpowers/workflow.json"
+# Folders that can hold project settings. Without project-lookup only the
+# user-level settings apply.
+case "$0" in
+    */*|*\\*) SCRIPT_DIR="${0%[/\\]*}" ;;
+    *) SCRIPT_DIR="." ;;
+esac
+find_project_path() { project_path=""; return 1; }
+if [[ -r "$SCRIPT_DIR/project-lookup" ]]; then
+    # shellcheck source=/dev/null
+    . "$SCRIPT_DIR/project-lookup"
+    list_project_dirs "$CWD" "${CLAUDE_PROJECT_DIR:-}"
+fi
+WORKFLOW_FILE=""
 WORKFLOW_LABEL="docs/superpowers/workflow.json"
+if find_project_path "$WORKFLOW_LABEL"; then WORKFLOW_FILE="$project_path"; fi
 if [[ ! -f "$WORKFLOW_FILE" ]]; then
     WORKFLOW_FILE="$HOME/.claude/superpowers/workflow.json"
+    # shellcheck disable=SC2088 # display label, the tilde is literal
     WORKFLOW_LABEL="~/.claude/superpowers/workflow.json"
 fi
 
 if [[ ! -f "$WORKFLOW_FILE" ]]; then
     trace "?" "skip" "no-workflow-file"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
-# Verify workflow file is parseable (fail-open if not).
-if ! jq empty "$WORKFLOW_FILE" 2>/dev/null; then
+# Verify workflow file is parseable (fail-open if not). Read on stdin: native
+# Windows jq cannot open a Git Bash path that holds brackets.
+if ! jq empty 2>/dev/null < "$WORKFLOW_FILE"; then
     trace "?" "skip" "workflow-file-unparseable"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # 4. Only "at-end" activates the gate; absent key or any other value →
 #    per-task default, byte-identical vanilla behavior.
-COMMIT_STRATEGY=$(jq -r '.commitStrategy // ""' "$WORKFLOW_FILE" 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[0]}")
+COMMIT_STRATEGY=$(jq -r '.commitStrategy // ""' 2>/dev/null < "$WORKFLOW_FILE" | tr -d '\r'; exit "${PIPESTATUS[0]}")
 if [[ "$COMMIT_STRATEGY" != "at-end" ]]; then
     trace "?" "skip" "strategy='$COMMIT_STRATEGY'"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # 5. Extract description; only plan-shaped tasks are gated. Plan-shaped =
 #    json:metadata fence or the plugin's task-template headers (same signals
 #    as pre-taskcreate-model-tier). Ad-hoc tasks mentioning commits are
 #    legitimate work and never blocked.
-DESCRIPTION=$(echo "$INPUT" | jq -r '.tool_input.description // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+DESCRIPTION=$(printf '%s\n' "$INPUT" | jq -r '.tool_input.description // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 
 if ! printf '%s' "$DESCRIPTION" | grep -q '```json:metadata' \
    && ! printf '%s' "$DESCRIPTION" | grep -qE '\*\*(Goal|Acceptance Criteria|Verify):\*\*'; then
     trace "?" "skip" "not-plan-shaped subject=$SUBJECT"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # 6. Exempt the required final commit task. The notice names it verbatim -
@@ -94,7 +109,7 @@ fi
 #    not exempt, so a real per-task commit cannot hide behind a verbose title.
 if printf '%s' "$SUBJECT" | grep -qiE '^[ ]*(task[ ]*[0-9]+[.:][ ]*)?commit the full implementation[.!]?[ ]*$'; then
     trace "?" "pass" "final-commit-task subject=$SUBJECT"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # 7. Commit-step detection (case-insensitive):
@@ -114,7 +129,7 @@ fi
 
 if [[ -z "$COMMIT_SIGNAL" ]]; then
     trace "?" "pass" "no-commit-step subject=$SUBJECT"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # 8. BLOCK with self-teaching message.

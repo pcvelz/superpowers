@@ -20,11 +20,17 @@
 #   2. tool_name != "Agent" → allow.
 #   3. subagent_type set and != "general-purpose" → allow when a model param
 #      was passed explicitly (custom types keep their own cost profiles).
-#      With NO model param, resolve the agent definition's frontmatter
-#      `model:` from .claude/agents/<type>.md (project then user) and run the
-#      tier check against it; unresolvable or `inherit` → allow (fail-open).
+#      With NO model param, resolve the frontmatter `model:` of the agent
+#      definition named <type> under .claude/agents/ (project then user) and
+#      run the tier check against it; unresolvable or `inherit` → allow
+#      (fail-open).
+#      With "enforceEffort", the effort that counts (the call's `effort`
+#      parameter unless the type is "fork", else the definition's `effort:`)
+#      is checked first, for every dispatch serving a tiered task; and a
+#      definition pinning `effort:` but no `model:` has a passed model checked.
 #   4. Routing file absent or unparseable → allow (dormant / fail-open).
-#      Lookup: <cwd>/docs/superpowers/model-routing.json first, else
+#      Lookup: docs/superpowers/model-routing.json in the project's folders
+#      (see project-lookup) first, else
 #      $HOME/.claude/superpowers/model-routing.json (user-level default).
 #      First file found wins entirely; no merging.
 #   5. No in_progress task, or task has neither "model" nor "modelTier" → allow.
@@ -48,14 +54,13 @@ trace() {
         "${reason:+ | $reason}" >> "$TRACE_LOG" 2>/dev/null || true
 }
 
-ALLOW='{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}'
 
 if [[ "${SUPERPOWERS_ROUTING_GUARD:-1}" == "0" ]]; then
     trace "?" "skip" "guard=0"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
-trap 'trace "?" "error" "trap-ERR"; echo "$ALLOW"; exit 0' ERR
+trap 'trace "?" "error" "trap-ERR"; exit 0' ERR
 
 INPUT=$(cat)
 
@@ -67,10 +72,12 @@ INPUT=$(cat)
 # Trailing `tr -d '\r'` strips the CRLF that native Windows jq/python3
 # emit (no-op elsewhere); `exit "${PIPESTATUS[N]}"` re-exports the
 # producer's exit status so the fail-open fallbacks keep firing.
-FIELDS=$(echo "$INPUT" | jq -r '[(.tool_name // ""), (.tool_input.model // ""), (.tool_input.subagent_type // ""), (.cwd // ""), (.transcript_path // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
-{ IFS= read -r TOOL_NAME; IFS= read -r AGENT_MODEL; IFS= read -r AGENT_TYPE; IFS= read -r CWD; IFS= read -r TRANSCRIPT_PATH; } <<< "$FIELDS" || true
+# printf, not echo: where echo expands backslash escapes (POSIX-mode bash on
+# macOS, xpg_echo) a JSON "\n" turns into a raw newline and jq fails (#48).
+FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.tool_input.model // ""), (.tool_input.subagent_type // ""), (.cwd // ""), (.transcript_path // ""), (.tool_input.effort // ""), (.session_id // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+{ IFS= read -r TOOL_NAME; IFS= read -r AGENT_MODEL; IFS= read -r AGENT_TYPE; IFS= read -r CWD; IFS= read -r TRANSCRIPT_PATH; IFS= read -r CALL_EFFORT; IFS= read -r SESSION_ID; } <<< "$FIELDS" || true
 
-[[ "$TOOL_NAME" != "Agent" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; echo "$ALLOW"; exit 0; }
+[[ "$TOOL_NAME" != "Agent" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; exit 0; }
 
 # Custom agent types (subagent_type set and != "general-purpose") with an
 # explicit model param stay fully exempt - they have their own cost profiles
@@ -78,16 +85,16 @@ FIELDS=$(echo "$INPUT" | jq -r '[(.tool_name // ""), (.tool_input.model // ""), 
 # dispatches are routed. The exemption hid one real drift path though: a
 # custom type with NO model param. The Agent tool contract is "param omitted →
 # the agent definition's model, else inherit the parent", so resolve the
-# frontmatter `model:` pin from .claude/agents/<type>.md (project first, then
-# user-level) and run the tier check against it. Unresolvable (no def file,
-# no model key, or `model: inherit`) → exempt, fail-open as before.
-# Resolve a single key out of an agent definition's FIRST YAML fence.
+# frontmatter `model:` pin of the definition (project first, then user-level)
+# and run the tier check against it. Unresolvable (no def file, no model key,
+# or `model: inherit`) → exempt, fail-open as before.
+# Model and effort come out of the definition's FIRST YAML fence.
 # Value normalization: strip a trailing YAML comment, then CR/space/quotes
 # (model: "sonnet" == model: sonnet # note == model: sonnet) - a decorated
 # but valid pin must not read as unknown and wrongly block. The scan is
-# bounded to the first fence pair via awk, so a stray '---' pair with a
-# model: line in the BODY cannot mint a phantom pin. CRLF-fenced defs match
-# no fence and resolve empty.
+# bounded to the first fence pair, so a stray '---' pair with a model: line
+# in the BODY cannot mint a phantom pin. CRLF-fenced defs match no fence and
+# resolve empty.
 #
 # Lookup order: project, then user level. These are the only two locations that
 # can hold an agent definition here - this plugin deliberately ships NO named
@@ -97,17 +104,47 @@ FIELDS=$(echo "$INPUT" | jq -r '[(.tool_name // ""), (.tool_input.model // ""), 
 # keeps them behind the opt-in instead of costing every install unconditionally.
 # A third <plugin_root>/agents/ path was tried and removed: with nothing shipped
 # there it could never resolve, so it was dead code by construction.
-resolve_agent_key() {
-    local type="$1" key="$2" def val=""
-    for def in "${CWD:-$PWD}/.claude/agents/$type.md" \
-               "$HOME/.claude/agents/$type.md"; do
-        [[ -f "$def" ]] || continue
-        val=$(awk '/^---$/{n++; next} n==1' "$def" 2>/dev/null \
-              | sed -n "s/^$key:[[:space:]]*//p" | head -1 \
-              | sed 's/[[:space:]]*#.*$//' | tr -d "\r \"'")
-        [[ -n "$val" ]] && break
-    done
-    printf '%s' "$val"
+#
+# A definition is named by its `name:`, in any subfolder of the agents folder;
+# <type>.md without a `name:` goes by its filename. The first definition found
+# supplies both keys, so a project definition borrows none from a user one.
+# shellcheck disable=SC2016 # awk program, not shell expansions
+AGENT_DEF_AWK='
+function value(s) { sub(/^[a-z]+:[ \t]*/, "", s); sub(/[ \t]*#.*$/, "", s); gsub(/[ "\047\r]/, "", s); return s }
+function flush() { if (seen && !done && (name == want || (name == "" && bare))) { print "found"; print model; print effort; done = 1 } }
+BEGIN { want = ENVIRON["AGENT_DEF_TYPE"] }
+FNR == 1 { flush(); fences = 0; name = model = effort = ""; seen = 1 }
+/^---$/ { fences++; next }
+fences != 1 { next }
+/^name:/ && name == "" { name = value($0) }
+/^model:/ && model == "" { model = value($0) }
+/^effort:/ && effort == "" { effort = value($0) }
+END { flush() }
+'
+
+# resolve_agent_def TYPE sets DEF_MODEL and DEF_EFFORT (empty when unknown).
+resolve_agent_def() {
+    local type="$1" dir agents found out
+    DEF_MODEL=""
+    DEF_EFFORT=""
+    while IFS= read -r dir; do
+        [[ -n "$dir" ]] || continue
+        agents="$dir/.claude/agents"
+        out=""
+        # The usual place first: it spares reading every definition.
+        if [[ "$type" != */* && "$type" != *\\* && -f "$agents/$type.md" ]]; then
+            out=$(AGENT_DEF_TYPE="$type" awk -v bare=1 "$AGENT_DEF_AWK" "$agents/$type.md" 2>/dev/null) || true
+        fi
+        # An unreadable .md stops awk, hiding later files: the user's own broken setup, not worth a process per file.
+        if [[ -z "$out" && -d "$agents" ]]; then
+            out=$(AGENT_DEF_TYPE="$type" find -L "$agents" -type f -name '*.md' -exec awk -v bare=0 "$AGENT_DEF_AWK" {} + 2>/dev/null) || true
+        fi
+        # find may start awk more than once: only the first block counts.
+        found=""
+        { IFS= read -r found; IFS= read -r DEF_MODEL; IFS= read -r DEF_EFFORT; } <<< "$out" || true
+        [[ "$found" == "found" ]] && break
+    done <<< "$project_dirs$HOME"
+    return 0
 }
 
 # Routing config is read BEFORE the agent-type block on purpose: whether the
@@ -118,29 +155,45 @@ resolve_agent_key() {
 
 # Locate routing file: project first, then user-level default. First found wins.
 [[ -z "$CWD" ]] && CWD="$PWD"
-ROUTING_FILE="$CWD/docs/superpowers/model-routing.json"
+# Folders that can hold project settings. Without project-lookup only the
+# user-level settings apply.
+case "$0" in
+    */*|*\\*) SCRIPT_DIR="${0%[/\\]*}" ;;
+    *) SCRIPT_DIR="." ;;
+esac
+project_dirs=""
+find_project_path() { project_path=""; return 1; }
+if [[ -r "$SCRIPT_DIR/project-lookup" ]]; then
+    # shellcheck source=/dev/null
+    . "$SCRIPT_DIR/project-lookup"
+    list_project_dirs "$CWD" "${CLAUDE_PROJECT_DIR:-}"
+fi
+ROUTING_FILE=""
 ROUTING_LABEL="docs/superpowers/model-routing.json"
+if find_project_path "$ROUTING_LABEL"; then ROUTING_FILE="$project_path"; fi
 if [[ ! -f "$ROUTING_FILE" ]]; then
     ROUTING_FILE="$HOME/.claude/superpowers/model-routing.json"
+    # shellcheck disable=SC2088 # display label, the tilde is literal
     ROUTING_LABEL="~/.claude/superpowers/model-routing.json"
 fi
 
 if [[ ! -f "$ROUTING_FILE" ]]; then
     trace "?" "skip" "no-routing-file"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
-# Parse routing file; fail-open if unparseable.
-ROUTING_JSON=$(jq '.' "$ROUTING_FILE" 2>/dev/null) || {
+# Parse routing file; fail-open if unparseable. Read on stdin: native Windows
+# jq cannot open a Git Bash path that holds brackets.
+ROUTING_JSON=$(jq '.' 2>/dev/null < "$ROUTING_FILE") || {
     trace "?" "skip" "routing-file-unparseable"
-    echo "$ALLOW"; exit 0
+    exit 0
 }
 
 # Effort enforcement is a separate, explicitly opted-in dial. Absent or false
 # -> the effort map stays advisory exactly as before (the session-start notice
 # carries it and nothing checks it), so no existing install changes behavior.
 # True -> a dispatch serving a tiered task must resolve to that tier's effort.
-ENFORCE_EFFORT=$(echo "$ROUTING_JSON" | jq -r '.enforceEffort // false' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+ENFORCE_EFFORT=$(printf '%s\n' "$ROUTING_JSON" | jq -r '.enforceEffort // false' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 
 # Custom agent types (subagent_type set and != "general-purpose") with an
 # explicit model param keep their MODEL exemption - they have their own cost
@@ -149,11 +202,24 @@ ENFORCE_EFFORT=$(echo "$ROUTING_JSON" | jq -r '.enforceEffort // false' 2>/dev/n
 # inherit the parent", so the frontmatter model: pin is resolved and the tier
 # check runs against it. Unresolvable or `inherit` -> model check exempt,
 # fail-open as before.
+#
+# The effort that counts is the call's `effort` parameter (Claude Code 2.1.292
+# or newer), which overrides the definition; a fork ignores it.
 MODEL_EXEMPT=""
-AGENT_EFFORT=""
-if [[ -n "$AGENT_TYPE" && "$AGENT_TYPE" != "general-purpose" ]]; then
-    AGENT_EFFORT=$(resolve_agent_key "$AGENT_TYPE" "effort")
-    DEF_MODEL=$(resolve_agent_key "$AGENT_TYPE" "model")
+DEF_MODEL=""
+DEF_EFFORT=""
+CUSTOM_TYPE=""
+[[ -n "$AGENT_TYPE" && "$AGENT_TYPE" != "general-purpose" ]] && CUSTOM_TYPE=1
+# With enforcement off, a passed model is exempt whatever the definition says,
+# so there is nothing to search for.
+if [[ -n "$CUSTOM_TYPE" ]] && [[ "$ENFORCE_EFFORT" == "true" || -z "$AGENT_MODEL" ]]; then
+    resolve_agent_def "$AGENT_TYPE"
+fi
+AGENT_EFFORT="$DEF_EFFORT"
+if [[ -n "$CALL_EFFORT" && "$AGENT_TYPE" != "fork" ]]; then
+    AGENT_EFFORT="$CALL_EFFORT"
+fi
+if [[ -n "$CUSTOM_TYPE" ]]; then
     if [[ -n "$DEF_MODEL" && "$DEF_MODEL" != "inherit" ]]; then
         # The definition carries its own model - a real cost profile.
         if [[ -n "$AGENT_MODEL" ]]; then
@@ -163,7 +229,7 @@ if [[ -n "$AGENT_TYPE" && "$AGENT_TYPE" != "general-purpose" ]]; then
             AGENT_MODEL="$DEF_MODEL"
             trace "?" "resolved" "custom-agent-type type=$AGENT_TYPE model=$AGENT_MODEL effort=${AGENT_EFFORT:-none}"
         fi
-    elif [[ "$ENFORCE_EFFORT" == "true" && -n "$AGENT_MODEL" && -n "$AGENT_EFFORT" ]]; then
+    elif [[ "$ENFORCE_EFFORT" == "true" && -n "$AGENT_MODEL" && -n "$DEF_EFFORT" ]]; then
         # Definition pins an effort but no model: it has opted INTO the routing
         # system and deliberately left the model to the call. So the param is
         # the only model signal and must obey the tier - otherwise the very
@@ -186,11 +252,11 @@ if [[ -n "$AGENT_TYPE" && "$AGENT_TYPE" != "general-purpose" ]]; then
         # check below has no matching carve-out, so under enforceEffort such a
         # type IS blocked while a routed task is in_progress - it pins no
         # effort, which is exactly the hole enforcement exists to close. That
-        # is announced, not incidental: the enforced session-start notice tells
-        # the session to route through an effort-pinned type. It does bite
-        # built-ins like Explore, which cannot be pinned without shadowing
-        # them; whether they deserve a carve-out is an open decision, not
-        # something to infer from this comment.
+        # is announced, not incidental: the enforced session-start notice asks
+        # for effort on the call or an effort-pinned type. Built-ins like
+        # Explore can be given an effort on the call. A fork ignores it; whether
+        # it deserves a carve-out is an open decision, not something to infer
+        # from this comment.
         trace "?" "resolved" "routed-type-param-model type=$AGENT_TYPE model=$AGENT_MODEL effort=$AGENT_EFFORT"
     elif [[ -n "$AGENT_MODEL" ]]; then
         # Effort enforcement off: keep the historical unconditional exemption.
@@ -209,13 +275,32 @@ fi
 # put a ~50-90ms tax (roughly 2x wall time, measured) on every Agent dispatch for
 # every model-routing user, including those who never opted into enforcement.
 if [[ -n "$MODEL_EXEMPT" && "$ENFORCE_EFFORT" != "true" ]]; then
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 [[ -z "$TRANSCRIPT_PATH" || ! -f "$TRANSCRIPT_PATH" ]] && {
     trace "?" "skip" "no-transcript"
-    echo "$ALLOW"; exit 0
+    exit 0
 }
+
+# The transcript is written late: a TaskUpdate in_progress and the Agent call
+# in the SAME assistant message leaves the update invisible here (the gate saw
+# no task and let a wrong model through). Claude Code's per-task store files
+# are already current at hook time, so the scan below merges them in: a store
+# file is the truth for its task id (status, subject, description, metadata),
+# tasks without a file keep the transcript, no store folder changes nothing.
+# Same convention as hooks/examples/stop-wait-guard.sh.
+[[ -z "$SESSION_ID" && -n "$TRANSCRIPT_PATH" ]] && { SESSION_ID="${TRANSCRIPT_PATH##*/}"; SESSION_ID="${SESSION_ID%.jsonl}"; }
+TASKS_DIR=""
+TASKS_DIR_FULL=""
+# Only a plainly safe session id may become a path component; anything else
+# (e.g. "../..") means the store lookup is skipped entirely.
+if [[ -n "$SESSION_ID" && "$SESSION_ID" =~ ^[A-Za-z0-9_-]+$ ]]; then
+    TASKS_BASE="${SUPERPOWERS_TASKS_DIR:-${CLAUDE_CONFIG_DIR:-$HOME/.claude}/tasks}"
+    # Read both layouts: interactive sessions use session-<sid8>, headless the full id.
+    TASKS_DIR="$TASKS_BASE/session-${SESSION_ID:0:8}"
+    TASKS_DIR_FULL="$TASKS_BASE/$SESSION_ID"
+fi
 
 # Walk the transcript: collect ALL in_progress tasks + their model/modelTier.
 # Bounded parallel dispatch means several tasks can be in_progress at once
@@ -234,9 +319,12 @@ fi
 # skips json.loads. This keeps the scan linear-in-bytes, avoids loading hundreds
 # of MB into memory, and — unlike text-mode readlines() — means one invalid-UTF-8
 # byte poisons only its own line instead of disabling the gate for the session.
-# Output: four lines — task_id, has_pin, subject, comma-joined tiers.
+# tool_result lines matter ONLY for TaskUpdate calls (result presence decides
+# what is still running), so they are parsed only while one of those call ids
+# is pending — a plain substring test on the raw line, and the set stays tiny
+# because results follow their call within a few lines.
 PY_SCAN='
-import json, re, sys
+import json, glob, os, re, sys
 path = sys.argv[1]
 
 creates = []       # (tool_use_id, meta) in creation order
@@ -254,11 +342,32 @@ try:
 except Exception:
     print("?\nfalse\n\n"); sys.exit(0)
 
+# Precedence per task id, because the two sources race (see the store merge
+# below): Claude Code runs the calls of one message in parallel, so at hook
+# time the store can be OLDER than the transcript (a call still running) as
+# easily as the transcript is older than the store (written late).
+#   1. A transcript TaskUpdate with a status whose tool_result has not
+#      arrived yet is still running - its status counts, above the store.
+#      The last one counts when there are more.
+#   2. Otherwise the store file, when there is one.
+#   3. Otherwise the transcript, as before.
+# A TaskUpdate whose result is an error never counted (#60) and still does
+# not; a failed call is not "running", so the store stays in charge.
+updates = []       # (tool_use_id, tid, status) in transcript order
+has_result = set() # TaskUpdate tool_use ids whose result arrived
+failed = set()     # TaskUpdate tool_use ids with an error result: never happened
+pending = set()    # TaskUpdate tool_use ids still waiting for their result
 with f:
     for line in f:
         if (b"TaskCreate" not in line and b"TaskUpdate" not in line
                 and b"created successfully" not in line):
-            continue
+            hit = False
+            for uid in pending:
+                if uid and uid.encode() in line:
+                    hit = True
+                    break
+            if not hit:
+                continue
         try:
             e = json.loads(line)
         except Exception:
@@ -283,20 +392,43 @@ with f:
                 if isinstance(inp.get("metadata"), dict):
                     upd_meta[tid] = inp["metadata"]
                 status = inp.get("status")
-                if status == "in_progress":
-                    if tid in inprogress:
-                        inprogress.remove(tid)
-                    inprogress.append(tid)
-                elif status in ("completed", "cancelled", "deleted"):
-                    if tid in inprogress:
-                        inprogress.remove(tid)
+                if status:
+                    updates.append((c.get("id"), tid, status))
+                    pending.add(c.get("id"))
             elif t == "tool_result":
+                uid = c.get("tool_use_id")
+                if uid in pending:
+                    has_result.add(uid)
+                    if c.get("is_error"):
+                        failed.add(uid)
+                    pending.discard(uid)
                 content = c.get("content")
                 if isinstance(content, list):
                     content = " ".join(b.get("text", "") for b in content if isinstance(b, dict))
                 m = CREATE_RE.search(content if isinstance(content, str) else "")
                 if m:
                     real_id[c.get("tool_use_id")] = m.group(1)
+
+# Apply status updates in transcript order; error-resulted ones never
+# happened. Track in-flight ones (no result at all): still running, so
+# their status is newer than the store. A later update of the same task
+# WITH a result ends the in-flight state (e.g. a call killed mid-flight
+# left a result-less update behind; the next settled update settles it).
+inflight = {}
+for uid, tid, status in updates:
+    if uid in failed:
+        continue
+    if status == "in_progress":
+        if tid in inprogress:
+            inprogress.remove(tid)
+        inprogress.append(tid)
+    elif status in ("completed", "cancelled", "deleted"):
+        if tid in inprogress:
+            inprogress.remove(tid)
+    if uid not in has_result:
+        inflight[tid] = status
+    else:
+        inflight.pop(tid, None)
 
 # Key tasks by native id when results are present, else by 1..N creation order.
 if real_id:
@@ -307,6 +439,57 @@ for tid, desc in upd_desc.items():
     tasks.setdefault(tid, {"subject": "", "description": "", "metadata": None})["description"] = desc
 for tid, meta in upd_meta.items():
     tasks.setdefault(tid, {"subject": "", "description": "", "metadata": None})["metadata"] = meta
+
+# Merge the task store: files under the two folders handed in as argv[2:]
+# (session-<sid8> then the full id; either may not exist). A file is the
+# truth for its task id; a broken file (unreadable, not an object, no "id")
+# is skipped - a broken store must never raise. Tasks only the store shows
+# as in progress join `inprogress` in file-modification order, so the last
+# one started lands last.
+store = {}
+for d in sys.argv[2:]:
+    if not d or not os.path.isdir(d):
+        continue
+    for fp in glob.glob(os.path.join(glob.escape(d), "*.json")):
+        try:
+            tk = json.load(open(fp, encoding="utf-8"))
+        except Exception:
+            continue
+        if not isinstance(tk, dict) or not tk.get("id"):
+            continue
+        store[str(tk["id"])] = (tk, fp)
+
+def mtime(fp):
+    try:
+        return os.path.getmtime(fp)
+    except OSError:
+        return 0.0
+
+added = []
+for tid, (tk, fp) in store.items():
+    if tid in inflight:
+        continue  # a call still running is newer than the store
+    t = tasks.setdefault(tid, {"subject": "", "description": "", "metadata": None})
+    t["subject"] = tk.get("subject", "") or ""
+    t["description"] = tk.get("description", "") or ""
+    # No metadata key at all: keep whatever the transcript carried. A key
+    # (dict or not) makes the file the truth.
+    if "metadata" in tk:
+        md = tk["metadata"]
+        t["metadata"] = md if isinstance(md, dict) else None
+    st = tk.get("status")
+    if st == "in_progress":
+        if tid not in inprogress:
+            added.append((mtime(fp), tid))
+    elif st is not None:
+        # Any other status takes the task out of inprogress - pending
+        # (put back) just as much as completed/cancelled/deleted, matching
+        # pre-agent-task-dispatch-validate.
+        if tid in inprogress:
+            inprogress.remove(tid)
+added.sort()
+for _, tid in added:
+    inprogress.append(tid)
 
 def fence_meta(desc):
     m = re.search(r"```json:metadata\s*\n(.*?)\n```", desc, re.DOTALL)
@@ -349,7 +532,7 @@ print("\n".join([
 ]))
 '
 
-RESULT=$(python3 -c "$PY_SCAN" "$TRANSCRIPT_PATH" 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[0]}") || RESULT=$'?\nfalse\n\n'
+RESULT=$(python3 -c "$PY_SCAN" "$TRANSCRIPT_PATH" "$TASKS_DIR" "$TASKS_DIR_FULL" 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[0]}") || RESULT=$'?\nfalse\n\n'
 { IFS= read -r TASK_ID; IFS= read -r HAS_PIN; IFS= read -r SUBJECT; IFS= read -r TIERS_CSV; } <<< "$RESULT" || true
 TASK_ID="${TASK_ID:-?}"
 TIERS_DISPLAY="$TIERS_CSV"
@@ -357,7 +540,7 @@ TIERS_DISPLAY="$TIERS_CSV"
 # No in_progress task, or none of them carries a tier or pin → allow.
 if [[ "$HAS_PIN" != "true" && -z "$TIERS_CSV" ]]; then
     trace "$TASK_ID" "pass" "no-tier-requirement"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # ---------------------------------------------------------------------------
@@ -367,10 +550,10 @@ fi
 # independent dial: a task that pins its own model still has a tier effort to
 # obey, and the model branches below all exit early on their own terms.
 #
-# The Agent tool has no effort parameter, so the effort a dispatch will run at
-# is whatever its agent definition pins. That makes the enforceable rule
-# "route through something that pins the required effort" - which is exactly
-# what the session notice already asks for in prose.
+# The effort a dispatch will run at is the call's `effort` parameter, else what
+# its agent definition pins (a fork ignores the parameter). That makes the
+# enforceable rule "pass the required effort, or route through something that
+# pins it".
 #
 # Allowed set mirrors the model side: the union of the in-progress tiers'
 # efforts PLUS the "standard" reviewer effort, since spec and code-quality
@@ -378,7 +561,7 @@ fi
 # resolving to "inherit" removes the constraint entirely.
 effort_for_tier() {
     local tier="$1" v
-    v=$(echo "$ROUTING_JSON" | jq -r --arg t "$tier" '.effort[$t] // empty' 2>/dev/null | tr -d '\r')
+    v=$(printf '%s\n' "$ROUTING_JSON" | jq -r --arg t "$tier" '.effort[$t] // empty' 2>/dev/null | tr -d '\r')
     if [[ -z "$v" ]]; then
         # Implicit default - the same map the session-start notice carries when
         # the routing file has no "effort" key. Without this, enforceEffort on
@@ -437,18 +620,19 @@ if [[ "$ENFORCE_EFFORT" == "true" && -n "$TIERS_CSV" ]]; then
                     echo "Your Agent call resolves to effort '$AGENT_EFFORT'."
                 fi
                 echo
-                echo "The Agent tool has no effort parameter, so effort comes from the"
-                echo "agent definition named by subagent_type. Dispatch through an"
-                echo "effort-pinned agent type whose frontmatter pins the required"
-                echo "effort. Enabling enforcement via /onboard writes effort-low,"
-                echo "effort-medium and effort-high into .claude/agents/ for exactly"
-                echo "this; they pin no model, so keep passing the model parameter"
-                echo "as usual. Any agent definition of your own works too - it just"
-                echo "needs an 'effort:' key in its frontmatter."
+                echo "Pass the effort parameter on the Agent call (Claude Code 2.1.292"
+                echo "or newer): it overrides the definition, a fork ignores it. Or"
+                echo "dispatch through an effort-pinned agent type whose frontmatter"
+                echo "pins the required effort. Enabling enforcement via /onboard"
+                echo "writes effort-low, effort-medium and effort-high into"
+                echo ".claude/agents/ for exactly this; they pin no model, so keep"
+                echo "passing the model parameter as usual. Any agent definition of"
+                echo "your own works too - it just needs an 'effort:' key in its"
+                echo "frontmatter."
                 echo
                 echo "Options:"
-                echo "  1. Re-issue with subagent_type set to an effort-pinned type"
-                echo "     matching one of: ${EFFORTS_OK[*]}"
+                echo "  1. Re-issue with effort set to one of: ${EFFORTS_OK[*]}"
+                echo "     or with a matching effort-pinned type."
                 echo "  2. If this dispatch genuinely serves no in_progress task, or a"
                 echo "     tier is wrong, update that task's metadata via TaskUpdate"
                 echo "     transparently, then retry."
@@ -472,7 +656,7 @@ fi
 # used to exit immediately at the top of the hook; it now lands here so the
 # effort check above still runs for these dispatches.
 if [[ -n "$MODEL_EXEMPT" ]]; then
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # Any in_progress task with a concrete model pin → defer entirely:
@@ -480,7 +664,7 @@ fi
 # the same dispatch from two gates would deadlock.
 if [[ "$HAS_PIN" == "true" ]]; then
     trace "$TASK_ID" "pass" "pin-owned-by-dispatch-validate"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 trace "$TASK_ID" "parsed" "tiers=$TIERS_DISPLAY"
@@ -493,13 +677,13 @@ ALLOWED=()
 IFS=',' read -r -a TIER_ARR <<< "$TIERS_CSV"
 for tier in ${TIER_ARR[@]+"${TIER_ARR[@]}"}; do
     [[ -z "$tier" ]] && continue
-    R=$(echo "$ROUTING_JSON" | jq -r --arg tier "$tier" '.[$tier] // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+    R=$(printf '%s\n' "$ROUTING_JSON" | jq -r --arg tier "$tier" '.[$tier] // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
     # Unknown tier member → drop it (fail-open per member; typos must not brick).
     [[ -z "$R" ]] && continue
     # Any member resolving to "inherit" → no constraint at all.
     if [[ "$R" == "inherit" ]]; then
         trace "$TASK_ID" "pass" "tier-inherit tiers=$TIERS_DISPLAY"
-        echo "$ALLOW"; exit 0
+        exit 0
     fi
     DUP=""
     for m in ${ALLOWED[@]+"${ALLOWED[@]}"}; do
@@ -511,15 +695,15 @@ done
 # Every tier was unknown to the routing file → fail-open.
 if [[ ${#ALLOWED[@]} -eq 0 ]]; then
     trace "$TASK_ID" "pass" "unknown-tier-failopen tiers=$TIERS_DISPLAY"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
-STANDARD_RESOLVED=$(echo "$ROUTING_JSON" | jq -r '.standard // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+STANDARD_RESOLVED=$(printf '%s\n' "$ROUTING_JSON" | jq -r '.standard // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 
 # "standard" → "inherit" makes the reviewer member a wildcard: allow any.
 if [[ "$STANDARD_RESOLVED" == "inherit" ]]; then
     trace "$TASK_ID" "pass" "standard-inherit-wildcard tiers=$TIERS_DISPLAY"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 if [[ -n "$STANDARD_RESOLVED" ]]; then
@@ -535,7 +719,7 @@ if [[ -n "$AGENT_MODEL" ]]; then
     for m in "${ALLOWED[@]}"; do
         if [[ "$AGENT_MODEL" == "$m" ]]; then
             trace "$TASK_ID" "pass" "tier-match tiers=$TIERS_DISPLAY model=$AGENT_MODEL"
-            echo "$ALLOW"; exit 0
+            exit 0
         fi
     done
 fi

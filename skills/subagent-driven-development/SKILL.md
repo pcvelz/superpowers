@@ -5,11 +5,11 @@ description: Use when executing implementation plans with independent tasks in t
 
 # Subagent-Driven Development
 
-Execute plan by dispatching fresh subagent per task, with two-stage review after each: spec compliance review first, then code quality review.
+Execute plan by dispatching fresh subagent per task, with one task review after each that returns two verdicts: spec compliance and code quality.
 
 **Why subagents:** You delegate tasks to specialized agents with isolated context. By precisely crafting their instructions and context, you ensure they stay focused and succeed at their task. They should never inherit your session's context or history — you construct exactly what they need. This also preserves your own context for coordination work.
 
-**Core principle:** Fresh subagent per task + two-stage review (spec then quality) = high quality, fast iteration
+**Core principle:** Fresh subagent per task + task review (spec and quality) = high quality, fast iteration
 
 **Continuous execution:** Do not pause to check in with your human partner between tasks. Execute all tasks from the plan without stopping. The only reasons to stop are the four named below, or all tasks complete. "Should I continue?" prompts and progress summaries waste their time — they asked you to execute the plan, so execute it.
 
@@ -26,6 +26,13 @@ operation; a security-sensitive action; a side effect outside this worktree
 that norms say you ask about first (a merge, a push to a shared branch, a
 publish); and a plan so broken that every path forward is a guess. For those,
 stop and ask.
+
+A step the plan already has their yes for does not stop you. When "User
+decisions (already made)" or the task itself records a yes for exactly this
+action on exactly this target, do it and ledger it: `Yes used: <action and
+target>`. A step that only describes the action is not a yes. A yes never
+stretches to another target or a wider action, and never to deleting or
+overwriting something that can't be restored, unless the yes names that loss.
 
 ## When to Use
 
@@ -50,7 +57,7 @@ digraph when_to_use {
 **vs. Executing Plans (parallel session):**
 - Same session (no context switch)
 - Fresh subagent per task (no context pollution)
-- Two-stage review after each task: spec compliance first, then code quality
+- Task review after each task: spec compliance and code quality
 - Faster iteration (no human-in-loop between tasks)
 
 ## The Process
@@ -102,6 +109,9 @@ superpowers-extended-cc:using-git-worktrees to create one or verify the existing
 Never start implementation on a main/master branch without your human
 partner's explicit consent.
 
+Before you dispatch Task 1, read
+[references/branch-guard.md](references/branch-guard.md) and follow it.
+
 Conversation memory does not survive compaction. In real sessions,
 controllers that lost their place have re-dispatched entire completed task
 sequences — the single most expensive failure observed. Track progress in
@@ -122,7 +132,8 @@ a ledger file, not only in the task list.
   when your context no longer remembers creating them. After compaction,
   trust the ledger and `git log` over your own recollection.
 - `git clean -fdx` will destroy the workspace (it's git-ignored scratch); if
-  that happens, recover from `git log`.
+  that happens, recover the completed tasks from `git log`. Rulings and
+  deferred minors are not in git: they are lost.
 - The ledger records STATE, not reasoning. Entries are the one-line forms
   in this skill (dispatch, fix round, complete, minor, parked, BLOCKED) —
   one event, one line; only a parked ruling may run to three. No
@@ -140,7 +151,11 @@ Read the plan once, note its context and Global Constraints. If the plan names a
 
 Before dispatching Task 1, read [references/preflight.md](references/preflight.md)
 and run the conflict scan it describes. Its table and rulings go in the
-ledger. Then `TaskCreate` a task per plan task with the full task text.
+ledger. Then call `TaskList`: plan tasks that exist already are used as they are,
+never created again. If there are none, recreate them from `<plan>.tasks.json`
+with their description unchanged (including the `json:metadata` fence), their
+`metadata` if the file has it, and `blockedBy`. Only when that file does not
+exist either, `TaskCreate` them from the plan text with the full task text.
 
 ## Dispatching with Metadata
 
@@ -213,7 +228,8 @@ and fix-round diffs need it.
 
 - **Task brief:** before dispatching an implementer, run this skill's
   `bash scripts/task-brief PLAN_FILE N` by its absolute path, from the
-  working tree you're executing in — it extracts the task's full text to a
+  working tree you're executing in — it writes the plan header (whose
+  Global Constraints bind every task) and the task's full text to a
   uniquely named file and prints the path. Compose the dispatch so the
   brief stays the single source of
   requirements. Your dispatch should contain: (1) one line on where this
@@ -243,7 +259,7 @@ and fix-round diffs need it.
   a pointer to that ledger entry in the dispatch.
 - Record the implementer's agent identity from the dispatch result —
   fix-loop rounds 1-3 resume this agent.
-- Never dispatch multiple implementation subagents in parallel (conflicts).
+- Never dispatch multiple implementation subagents in parallel (conflicts), except within the limits of Bounded Parallel Dispatch below.
 
 Template: [implementer-prompt.md](implementer-prompt.md)
 
@@ -278,7 +294,7 @@ needed.
 - Hand the reviewer its diff as a file: run this skill's
   `bash scripts/review-package PLAN_FILE BASE HEAD` by its absolute path, from
   the working tree you're executing in, and pass the reviewer the file path
-  it prints (or, without bash: `git log --oneline`, `git diff --stat`,
+  it prints (or, without bash: `git log`, `git diff --stat`,
   and `git diff -U10` for the range, redirected to one uniquely named
   file). The output never enters your own context, and the reviewer sees
   the commit list, stat summary, and full diff with context in one Read

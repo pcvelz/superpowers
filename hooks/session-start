@@ -1,7 +1,11 @@
-#!/usr/bin/env bash
+#!/bin/sh
 # SessionStart hook for superpowers plugin
+# shellcheck disable=SC2088,SC3010,SC3014,SC3015,SC3028,SC3034,SC3043,SC3045,SC3060
+# The disabled codes are bash/zsh-only constructs in the options block below,
+# which is guarded by `if [ -n "${BASH_VERSION:-}${ZSH_VERSION:-}" ]` and never
+# parsed for execution under plain POSIX sh (dash -n passes on this file).
 
-set -euo pipefail
+set -eu
 
 # Determine plugin root directory.
 # Splits $0 on its last / or \ (run-hook.cmd's cmd half passes a Windows
@@ -10,14 +14,43 @@ set -euo pipefail
 # PATH (anthropics/claude-code#43127) before any PATH-repairing sibling hook
 # in the same startup batch takes effect.
 #
-# No command substitution or pipe runs in this script: each one forks, and a
+# No command substitution or pipe runs under bash: each one forks, and a
 # fork costs tens of milliseconds under Git Bash on Windows. The paths stay
 # relative to the current directory, which is all the file read below needs.
+# This holds for people without a config file and without a trigger for the
+# onboard drift check further down; only those two cases start child processes.
 case "$0" in
   */*|*\\*) SCRIPT_DIR="${0%[/\\]*}" ;;
   *) SCRIPT_DIR="." ;;
 esac
 PLUGIN_ROOT="${SCRIPT_DIR}/.."
+
+nl='
+'
+tab='	'
+if [ -n "${BASH_VERSION:-}" ]; then
+  # shellcheck disable=SC3045 # bash builtin avoids a subshell fork (#2081)
+  printf -v cr '\r'
+else
+  cr=$(printf '\r' 2>/dev/null || true)
+fi
+
+routing_message=""
+workflow_message=""
+onboard_message=""
+if [ -n "${BASH_VERSION:-}" ] || [ -n "${ZSH_VERSION:-}" ]; then
+  set -o pipefail
+  # Options block and skill bootstrap below use bash pipelines whose failure
+  # must not be masked (e.g. sanitize_json_file's tr|iconv on an unreadable
+  # file must fall back to '{}'). dash never reaches this line.
+# Project settings are looked up in the folders project-lookup lists. Without
+# that file only the user-level settings apply.
+find_project_path() { project_path=""; return 1; }
+if [ -r "${SCRIPT_DIR}/project-lookup" ]; then
+    # shellcheck source=/dev/null
+    . "${SCRIPT_DIR}/project-lookup"
+    list_project_dirs "$PWD" "${CLAUDE_PROJECT_DIR:-}"
+fi
 
 # Model routing opt-in notice — when the project carries the routing file, or
 # a user-level default exists at ~/.claude/superpowers/ (project file wins).
@@ -57,8 +90,9 @@ regex_group1() {
     fi
 }
 routing_message=""
-routing_file="${PWD}/docs/superpowers/model-routing.json"
+routing_file=""
 routing_label="docs/superpowers/model-routing.json"
+if find_project_path "$routing_label"; then routing_file="$project_path"; fi
 if [ ! -f "$routing_file" ]; then
     # User-level default: applies to every project without a project file.
     routing_file="${HOME}/.claude/superpowers/model-routing.json"
@@ -66,7 +100,7 @@ if [ ! -f "$routing_file" ]; then
 fi
 if [ -f "$routing_file" ]; then
     routing_mapping=$(sanitize_json_file "$routing_file")
-    routing_message="\n\n<model-routing-active>This project routes plan-execution subagents to cheaper models. Mapping (${routing_label}): ${routing_mapping}. Plan-time: every plan task's json:metadata fence MUST carry \"modelTier\" — \"mechanical\" (1-2 files, complete spec with code in the steps, no design judgment; most tasks in a well-specified plan), \"standard\" (multi-file integration, pattern matching, debugging), or \"frontier\" (design/architecture judgment). Tie-break: spec completeness wins. Dispatch-time: pass the Agent model parameter resolved from the in-progress task's tier via the mapping (\"inherit\" = omit the parameter); spec and code-quality reviewers use the \"standard\" tier's model; the final whole-plan reviewer (after all tasks complete) stays at session level — omit the model parameter. A task metadata \"model\" pin overrides its tier. Plugin gates enforce both sides (kill switch: SUPERPOWERS_ROUTING_GUARD=0). Full rationale: docs/model-routing-flow.md in the plugin repo.</model-routing-active>"
+    routing_message=$'\n\n'"<model-routing-active>This project routes plan-execution subagents to cheaper models. Mapping (${routing_label}): ${routing_mapping}. Plan-time: every plan task's json:metadata fence MUST carry \"modelTier\" — \"mechanical\" (1-2 files, complete spec with code in the steps, no design judgment; most tasks in a well-specified plan), \"standard\" (multi-file integration, pattern matching, debugging), or \"frontier\" (design/architecture judgment). Tie-break: spec completeness wins. Dispatch-time: pass the Agent model parameter resolved from the in-progress task's tier via the mapping (\"inherit\" = omit the parameter); task reviewers use the \"standard\" tier's model; the final whole-plan reviewer (after all tasks complete) runs on the most capable available model - name it explicitly, an omitted model is the session's. A task metadata \"model\" pin overrides its tier. Plugin gates enforce both sides (kill switch: SUPERPOWERS_ROUTING_GUARD=0). Full rationale: docs/model-routing-flow.md in the plugin repo.</model-routing-active>"
     # Per-tier thinking-effort map. IMPLICIT BY DEFAULT: whenever routing is
     # active the notice carries the recommended map even if the file never
     # mentions effort — the orchestrating model picks effort autonomously at
@@ -98,11 +132,11 @@ if [ -f "$routing_file" ]; then
         enforce_effort="$rx_group"
     fi
     if [ "$enforce_effort" = "true" ]; then
-        effort_enforcement="ENFORCED: the dispatch gate resolves the effort your subagent_type pins (agent-definition frontmatter \`effort:\`) and blocks a dispatch that does not match the tier's effort. The Agent tool has no effort parameter, so route through an effort-pinned agent type — /onboard writes \`effort-low\`, \`effort-medium\` and \`effort-high\` into .claude/agents/ when enforcement is enabled, and they pin no model, so keep passing the model parameter as usual. Any agent definition carrying an \`effort:\` key works. Note that with enforcement on, such definitions also have their model parameter checked against the tier — an exemption they keep while enforcement is off."
+        effort_enforcement="ENFORCED: the dispatch gate takes the effort of the call (the Agent effort parameter), else the effort your subagent_type pins (agent-definition frontmatter \`effort:\`), and blocks a dispatch that does not match the tier's effort. Pass effort on the call, or use an effort-pinned agent type — /onboard writes \`effort-low\`, \`effort-medium\` and \`effort-high\` into .claude/agents/ when enforcement is enabled, and they pin no model, so keep passing the model parameter as usual. Any agent definition carrying an \`effort:\` key works. Note that with enforcement on, such definitions also have their model parameter checked against the tier — an exemption they keep while enforcement is off."
     else
         effort_enforcement="Advisory only; no gate enforces effort unless the routing file sets \"enforceEffort\": true."
     fi
-    routing_message="${routing_message} <effort-routing-active>Per-tier thinking effort for routed dispatches. Effort map (${effort_label}): ${effort_map} (\"inherit\" = session effort). Apply it wherever effort is controllable: Workflow agent() calls take a per-dispatch effort option; custom agent definitions can pin effort in frontmatter; the plain Agent tool has no effort parameter, so prefer effort-pinned agent types for routed-down dispatches. Capability and thinking effort are independent dials — raising effort on a routed-down model does not recover capability, so when a task outgrows its tier at the mapped effort, escalate the TIER (model), never the effort. In particular: Sonnet above medium costs Opus-class money for lower fidelity. ${effort_enforcement}</effort-routing-active>"
+    routing_message="${routing_message} <effort-routing-active>Per-tier thinking effort for routed dispatches. Effort map (${effort_label}): ${effort_map} (\"inherit\" = session effort). Apply it wherever effort is controllable: Workflow agent() calls take a per-dispatch effort option; custom agent definitions can pin effort in frontmatter; the Agent call takes an effort parameter (Claude Code 2.1.292 or newer). Capability and thinking effort are independent dials — raising effort on a routed-down model does not recover capability, so when a task outgrows its tier at the mapped effort, escalate the TIER (model), never the effort. In particular: Sonnet above medium costs Opus-class money for lower fidelity. ${effort_enforcement}</effort-routing-active>"
     # Back-compat: honor an explicit sonnetEffort key from earlier onboardings
     # as a Sonnet-specific override on top of the map.
     sonnet_effort=""
@@ -127,8 +161,9 @@ fi
 # Absent file, absent key, or any value other than "at-end" → no notice,
 # byte-identical default behavior (per-task commits). Fail-open throughout.
 workflow_message=""
-workflow_file="${PWD}/docs/superpowers/workflow.json"
+workflow_file=""
 workflow_label="docs/superpowers/workflow.json"
+if find_project_path "$workflow_label"; then workflow_file="$project_path"; fi
 if [ ! -f "$workflow_file" ]; then
     # User-level default: applies to every project without a project file.
     workflow_file="${HOME}/.claude/superpowers/workflow.json"
@@ -143,7 +178,7 @@ if [ -f "$workflow_file" ]; then
         commit_strategy="$rx_group"
     fi
     if [ "$commit_strategy" = "at-end" ]; then
-        workflow_message="\n\n<workflow-config-active>This project sets \"commitStrategy\": \"at-end\" (${workflow_label}): one commit per plan, not per task. Plan-time: OMIT the per-task Commit step from every task's Steps; instead add ONE final task — 'Commit the full implementation' — at the end of the plan, blockedBy ALL implementation tasks, whose steps stage and commit the entire change set as a single commit. Dispatch-time: tell implementer subagents NOT to commit (replace the 'Commit your work' instruction with: do not commit; leave all changes in the working tree — the coordinator's final task makes the single commit). Reviewers review the uncommitted working-tree diff instead of per-task commit SHAs. Ledger completion lines cite the working tree instead of a commit range: 'Task <N>: complete (working tree, at-end strategy, review clean)' — never invent placeholder hashes. A TaskCreate gate enforces the plan-time side; dispatch-time stays advisory - comply when composing implementer prompts. Default (per-task commits) resumes when the file or key is removed. Full rationale: docs/workflow-config-flow.md in the plugin repo.</workflow-config-active>"
+        workflow_message=$'\n\n'"<workflow-config-active>This project sets \"commitStrategy\": \"at-end\" (${workflow_label}): one commit per plan, not per task. Plan-time: OMIT the per-task Commit step from every task's Steps; instead add ONE final task — 'Commit the full implementation' — at the end of the plan, blockedBy ALL implementation tasks, whose steps stage and commit the entire change set as a single commit. Dispatch-time: tell implementer subagents NOT to commit (replace the 'Commit your work' instruction with: do not commit; leave all changes in the working tree — the coordinator's final task makes the single commit). Reviewers review the uncommitted working-tree diff instead of per-task commit SHAs: before each implementer, record BASE with subagent-driven-development's \`scripts/worktree-snapshot\` (not HEAD), package the task with \`scripts/review-package --uncommitted PLAN_FILE BASE\`, and use the snapshot id it prints as the BASE of a re-review. Run each with bash and its absolute path, from the working tree you're executing in. Ledger completion lines cite the working tree instead of a commit range: 'Task <N>: complete (working tree, at-end strategy, review clean)' — never invent placeholder hashes. A TaskCreate gate enforces the plan-time side; dispatch-time stays advisory - comply when composing implementer prompts. Default (per-task commits) resumes when the file or key is removed. Full rationale: docs/workflow-config-flow.md in the plugin repo.</workflow-config-active>"
     fi
     # Visual-companion opt-in: "always" → offer proactively on every brainstorming
     # path. Absent key or any other value → no notice, byte-identical default
@@ -155,42 +190,126 @@ if [ -f "$workflow_file" ]; then
         visual_companion="$rx_group"
     fi
     if [ "$visual_companion" = "always" ]; then
-        workflow_message="${workflow_message}\n\n<visual-companion-active>This project sets \"visualCompanion\": \"always\" (${workflow_label}): during brainstorming, on EVERY path (spike, bounded, architectural), offer the visual companion the moment the design involves a screen, a layout, a diagram, or a side-by-side comparison. Tripwire: if you are about to draw ANY ASCII mockup, layout sketch, or option comparison, STOP — the offer comes FIRST, as its own message, before the first ASCII character. Drawing ASCII layouts without having offered is the exact failure this setting exists to prevent. The offer itself follows the brainstorming skill unchanged: the user decides, a decline means text-only (ASCII is then fine) for the rest of the session. Default (just-in-time judgment call, architectural path only) resumes when the file or key is removed.</visual-companion-active>"
+        workflow_message="${workflow_message}"$'\n\n'"<visual-companion-active>This project sets \"visualCompanion\": \"always\" (${workflow_label}): during brainstorming, on EVERY path (spike, bounded, architectural), offer the visual companion the moment the design involves a screen, a layout, a diagram, or a side-by-side comparison. Tripwire: if you are about to draw ANY ASCII mockup, layout sketch, or option comparison, STOP — the offer comes FIRST, as its own message, before the first ASCII character. Drawing ASCII layouts without having offered is the exact failure this setting exists to prevent. The offer itself follows the brainstorming skill unchanged: the user decides, a decline means text-only (ASCII is then fine) for the rest of the session. Default (just-in-time judgment call, architectural path only) resumes when the file or key is removed.</visual-companion-active>"
     fi
+fi
+
+# Onboard drift check: run only for people with auto-update on for this
+# marketplace, or with the old settings entry for the check still in place.
+# read_settings FILE sets settings_content; empty unless FILE is a readable
+# regular file.
+read_settings() {
+    settings_content=""
+    if [ -f "$1" ] && [ -r "$1" ]; then
+        IFS= read -r -d '' settings_content 2>/dev/null < "$1" || true
+    fi
+}
+dead_entry='CLAUDE_PLUGIN_ROOT}/hooks/check-onboard-drift'
+auto_update_re='"superpowers-extended-cc-marketplace"[[:space:]]*:[[:space:]]*\{([^{}]|\{[^{}]*\})*"autoUpdate"[[:space:]]*:[[:space:]]*true'
+onboard_due=""
+onboard_message=""
+read_settings "${CLAUDE_CONFIG_DIR:-${HOME:-}/.claude}/settings.json"
+if [[ $settings_content == *"$dead_entry"* ]] || [[ $settings_content =~ $auto_update_re ]]; then
+    onboard_due=1
+elif find_project_path .claude/settings.json; then
+    read_settings "$project_path"
+    if [[ $settings_content =~ $auto_update_re ]]; then onboard_due=1; fi
+fi
+if [ -n "$onboard_due" ]; then
+    # A failing check is dropped whole, so half a line never gets through.
+    onboard_message=$("${BASH:-sh}" "$SCRIPT_DIR/check-onboard-drift" </dev/null 2>/dev/null) || onboard_message=""
+    if [ -n "$onboard_message" ]; then
+        onboard_message=$'\n\n'"$onboard_message"
+    fi
+fi
+
 fi
 
 # Read using-superpowers content with the read builtin (no cat, for the same
 # PATH-independence reason, and no $(< file) subshell). read returns 1 at end
-# of file, hence || true; the loop drops trailing newlines as $(< file) did.
+# of file, hence || true (or || [ -n "$line" ] in the POSIX line loop); the
+# loop drops trailing newlines as $(< file) did.
 skill_md="${PLUGIN_ROOT}/skills/using-superpowers/SKILL.md"
 using_superpowers_content="Error reading using-superpowers skill"
 if [ -r "$skill_md" ]; then
-  IFS= read -r -d '' using_superpowers_content < "$skill_md" || true
-  while [[ $using_superpowers_content == *$'\n' ]]; do
-    using_superpowers_content="${using_superpowers_content%$'\n'}"
+  if [ -n "${BASH_VERSION:-}" ]; then
+    # shellcheck disable=SC3045 # bash builtin reads the whole file in one call
+    IFS= read -r -d '' using_superpowers_content < "$skill_md" || true
+  else
+    using_superpowers_content=""
+    first_line=1
+    while IFS= read -r line || [ -n "$line" ]; do
+      if [ "$first_line" -eq 1 ]; then
+        using_superpowers_content=$line
+        first_line=0
+      else
+        using_superpowers_content="${using_superpowers_content}${nl}${line}"
+      fi
+    done < "$skill_md"
+  fi
+  while :; do
+    case "$using_superpowers_content" in
+      *"$nl") using_superpowers_content=${using_superpowers_content%"$nl"} ;;
+      *) break ;;
+    esac
   done
 fi
 
-# Escape string for JSON embedding using bash parameter substitution.
-# Each ${s//old/new} is a single C-level pass - orders of magnitude
-# faster than the character-by-character loop this replaces. The result
-# goes to a variable instead of stdout, so no $(...) subshell is needed.
-escape_for_json() {
-    local s="$1"
-    s="${s//\\/\\\\}"
-    s="${s//\"/\\\"}"
-    s="${s//$'\n'/\\n}"
-    s="${s//$'\r'/\\r}"
-    s="${s//$'\t'/\\t}"
-    using_superpowers_escaped="$s"
-}
+# Escape string for JSON embedding without a $(...) subshell.
+case "${BASH_VERSION:-}" in
+  [4-9].*|[1-9][0-9].*)
+    # Fast C-level passes on bash 4+ (Linux and Git Bash on Windows).
+    # Stock macOS /bin/bash is 3.2, whose pat_subst is quadratic on
+    # multibyte strings, so 3.x uses replace_all below.
+    # shellcheck disable=SC3060
+    escape_for_json() {
+      s=$1
+      s="${s//\\/\\\\}"
+      s="${s//\"/\\\"}"
+      [ -z "$cr" ] || s="${s//"$cr"/\\r}"
+      s="${s//"$nl"/\\n}"
+      s="${s//"$tab"/\\t}"
+      using_superpowers_escaped=$s
+    }
+    ;;
+  *)
+    replace_all() {
+      rest=$1
+      out=""
+      while :; do
+        case "$rest" in
+          *"$2"*)
+            out="${out}${rest%%"$2"*}$3"
+            rest=${rest#*"$2"}
+            ;;
+          *)
+            escaped="${out}${rest}"
+            break
+            ;;
+        esac
+      done
+    }
+
+    escape_for_json() {
+      escaped=$1
+      replace_all "$escaped" '\' '\\'
+      replace_all "$escaped" '"' '\"'
+      [ -z "$cr" ] || replace_all "$escaped" "$cr" '\r'
+      replace_all "$escaped" "$nl" '\n'
+      replace_all "$escaped" "$tab" '\t'
+      using_superpowers_escaped=$escaped
+    }
+    ;;
+esac
 
 escape_for_json "$routing_message"
 routing_escaped="$using_superpowers_escaped"
 escape_for_json "$workflow_message"
 workflow_escaped="$using_superpowers_escaped"
+escape_for_json "$onboard_message"
+onboard_escaped="$using_superpowers_escaped"
 escape_for_json "$using_superpowers_content"
-session_context="<EXTREMELY_IMPORTANT>\nYou have superpowers.\n\n**Below is the full content of your 'superpowers-extended-cc:using-superpowers' skill - your introduction to using skills. For all other skills, use the 'Skill' tool:**\n\n${using_superpowers_escaped}\n\n${routing_escaped}${workflow_escaped}\n</EXTREMELY_IMPORTANT>"
+session_context="<EXTREMELY_IMPORTANT>\nYou have superpowers.\n\n**Below is the full content of your 'superpowers-extended-cc:using-superpowers' skill - your introduction to using skills. For all other skills, use the 'Skill' tool:**\n\n${using_superpowers_escaped}\n\n${routing_escaped}${workflow_escaped}${onboard_escaped}\n</EXTREMELY_IMPORTANT>"
 
 # Output context injection as JSON.
 # Cursor hooks expect additional_context (snake_case).
@@ -198,14 +317,13 @@ session_context="<EXTREMELY_IMPORTANT>\nYou have superpowers.\n\n**Below is the 
 # SDK-standard clients expect additionalContext (top-level).
 # Claude Code reads BOTH additional_context and hookSpecificOutput without
 # deduplication, so we must emit only the field the current platform consumes.
-#
 # Uses printf instead of heredoc to work around bash 5.3+ heredoc hang.
 # See: https://github.com/obra/superpowers/issues/571
 #
 # emit_json absorbs EPIPE without a pipe through `cat`. On Windows + Git
 # Bash, the harness can close the hook's stdout before printf finishes, and
 # Git Bash's printf reports that EPIPE as "printf: write error: Permission
-# denied", which `set -euo pipefail` would let escape as a startup diagnostic
+# denied", which `set -eu` would let escape as a startup diagnostic
 # every session (#1612). SIGPIPE is ignored so other platforms see the same
 # EPIPE error instead of a signal; the error message is dropped and the
 # status ignored. No external command is involved, so a broken PATH (#2310)

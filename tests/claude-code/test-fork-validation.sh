@@ -89,6 +89,75 @@ else
     echo "  [PASS] No docs/plans/ in tracked files"
 fi
 
+# 7. Issue #57: SDD loads the plan's existing tasks before creating any, and
+#    the plan template carries the Interfaces block.
+echo "Test 7: SDD task loading order and Interfaces block..."
+SDD_SKILL="$REPO_ROOT/skills/subagent-driven-development/SKILL.md"
+WP_SKILL="$REPO_ROOT/skills/writing-plans/SKILL.md"
+ISSUE57_FAIL=0
+sdd_setup="$(awk '/^## Setup/{in_setup=1; next} /^## /{in_setup=0} in_setup{print}' "$SDD_SKILL")"
+first_taskcreate="$(printf '%s\n' "$sdd_setup" | grep -n 'TaskCreate' | head -1 | cut -d: -f1 || true)"
+first_tasklist="$(printf '%s\n' "$sdd_setup" | grep -n 'TaskList' | head -1 | cut -d: -f1 || true)"
+if [ -n "$first_tasklist" ] && { [ -z "$first_taskcreate" ] || [ "$first_tasklist" -lt "$first_taskcreate" ]; } \
+   && printf '%s\n' "$sdd_setup" | grep -q '.tasks.json'; then
+    echo "  [PASS] SDD Setup names TaskList before any TaskCreate and names .tasks.json"
+else
+    echo "  [FAIL] SDD Setup must name TaskList before any TaskCreate and name .tasks.json"
+    ISSUE57_FAIL=$((ISSUE57_FAIL + 1))
+fi
+if grep -q '\*\*Interfaces:\*\*' "$WP_SKILL"; then
+    echo "  [PASS] writing-plans task template has **Interfaces:**"
+else
+    echo "  [FAIL] writing-plans task template missing **Interfaces:**"
+    ISSUE57_FAIL=$((ISSUE57_FAIL + 1))
+fi
+FAILED=$((FAILED + ISSUE57_FAIL))
+
+# 8. Yeses up front: brainstorming asks for them before approval, writing-plans
+#    carries them into the header and Self-Review, and both build skills honor
+#    a yes the plan already records.
+echo "Test 8: Yeses asked up front and honored by build skills..."
+YES_FAIL=0
+BRAINSTORM_SKILL="$REPO_ROOT/skills/brainstorming/SKILL.md"
+SUBAGENT_SKILL="$REPO_ROOT/skills/subagent-driven-development/SKILL.md"
+EXEC_SKILL="$REPO_ROOT/skills/executing-plans/SKILL.md"
+if awk '/^## Size the Work/{in_size=1; next} /^## The Written Design/{in_size=0} in_size{print}' \
+       "$BRAINSTORM_SKILL" | grep -q '\*\*Needs your yes\*\*'; then
+    echo "  [PASS] brainstorming Size the Work names **Needs your yes**"
+else
+    echo "  [FAIL] brainstorming Size the Work must name **Needs your yes**"
+    YES_FAIL=$((YES_FAIL + 1))
+fi
+if grep -q '\*\*User decisions (already made):\*\*.*Needs your yes' "$WP_SKILL"; then
+    echo "  [PASS] writing-plans header points at the design's Needs your yes"
+else
+    echo "  [FAIL] writing-plans header must point at the design's Needs your yes"
+    YES_FAIL=$((YES_FAIL + 1))
+fi
+if grep -q '\*\*6\. Yeses:\*\*' "$WP_SKILL"; then
+    echo "  [PASS] writing-plans Self-Review has item 6 Yeses"
+else
+    echo "  [FAIL] writing-plans Self-Review must have item 6 Yeses"
+    YES_FAIL=$((YES_FAIL + 1))
+fi
+if awk '/Do NOT ask the user questions during write-plan/{found=1} found && /Self-Review, item 6/{ok=1; exit} END{exit !ok}' "$WP_SKILL"; then
+    echo "  [PASS] write-plan question ban names the item 6 exception"
+else
+    echo "  [FAIL] write-plan question ban must name the item 6 exception"
+    YES_FAIL=$((YES_FAIL + 1))
+fi
+YES_PARA_A="$(awk '/^A step the plan already has/{p=1} p{printf "%s ", $0} p && /^$/{exit}' "$SUBAGENT_SKILL")"
+YES_PARA_B="$(awk '/^A step the plan already has/{p=1} p{printf "%s ", $0} p && /^$/{exit}' "$EXEC_SKILL")"
+if [ -n "$YES_PARA_A" ] && [ "$YES_PARA_A" = "$YES_PARA_B" ] \
+   && printf '%s' "$YES_PARA_A" | grep -q 'Yes used:' \
+   && printf '%s' "$YES_PARA_A" | grep -q 'A step that only describes the action is not a yes.'; then
+    echo "  [PASS] build skills share the recorded-yes paragraph after the stop list"
+else
+    echo "  [FAIL] both build skills need the same recorded-yes paragraph right after the stop list"
+    YES_FAIL=$((YES_FAIL + 1))
+fi
+FAILED=$((FAILED + YES_FAIL))
+
 # Summary
 echo ""
 if [ $FAILED -eq 0 ]; then

@@ -1,0 +1,51 @@
+# shellcheck shell=sh
+# Sourced by the hooks, never run: where a project's settings can live.
+#
+# Rule: the folders from each start folder up to the one holding .git (a
+# folder, or a file in a linked worktree), nearest first. A start outside any
+# repo contributes only itself. Callers pass the hook's cwd and then
+# CLAUDE_PROJECT_DIR: the cwd may have left the project, and
+# CLAUDE_PROJECT_DIR is the folder the session started in, not the repo root.
+# No child process runs here.
+
+# list_project_dirs START... sets project_dirs: newline-terminated folders.
+list_project_dirs() {
+    project_dirs=""
+    _nl='
+'
+    for _start in "$@"; do
+        [ -n "$_start" ] || continue
+        case "$_nl$project_dirs" in *"$_nl$_start$_nl"*) continue ;; esac
+        _dir=$_start
+        _walk=""
+        while :; do
+            _walk="$_walk$_dir$_nl"
+            [ -e "$_dir/.git" ] && break
+            _up=${_dir%[/\\]*}
+            if [ -z "$_up" ] || [ "$_up" = "$_dir" ]; then
+                _walk="$_start$_nl"
+                break
+            fi
+            _dir=$_up
+        done
+        project_dirs="$project_dirs$_walk"
+    done
+}
+
+# find_project_path REL sets project_path to the first <folder>/REL that is a
+# file and returns 0, or sets it empty and returns 1. A folder of that name is
+# passed over.
+# shellcheck disable=SC2034 # project_path is read by the caller
+find_project_path() {
+    project_path=""
+    _rest=${project_dirs-}
+    while [ -n "$_rest" ]; do
+        _dir=${_rest%%"$_nl"*}
+        _rest=${_rest#*"$_nl"}
+        if [ -f "$_dir/$1" ]; then
+            project_path="$_dir/$1"
+            return 0
+        fi
+    done
+    return 1
+}

@@ -17,12 +17,14 @@
 # Decision order:
 #   1. SUPERPOWERS_ROUTING_GUARD=0 → allow.
 #   2. tool_name != "AskUserQuestion" → allow.
-#   3. Routing file absent (two-location lookup, same as sibling gates) → allow (dormant).
-#   4. Scan transcript: compute arm_pos (last writing-plans signal + TaskCreate after it).
+#   3. Routing file absent (project, then user level, same as sibling gates) → allow (dormant).
+#   4. Scan transcript: compute arm_pos (last writing-plans signal + a plan-task
+#      write after it: a TaskCreate, or a TaskUpdate carrying a non-empty
+#      description — writing-plans refines brainstorming-created tasks that way).
 #      Not armed → allow. Once work on the plan has started, the handoff is over:
 #      an Agent dispatch or a task set to in_progress after the plan's last
-#      TaskCreate disarms the guard. So does one earlier denial by this guard,
-#      which makes the block happen at most once per plan.
+#      plan-task write disarms the guard. So does one earlier denial by this
+#      guard, which makes the block happen at most once per plan.
 #   5. Armed + this call carries compliant two-option structure → allow.
 #   6. Armed + question contains "CLARIFICATION" token → allow (legitimate mid-plan question).
 #   7. Otherwise → block (exit 2) with teach message and verbatim required YAML.
@@ -41,14 +43,12 @@ trace() {
         "${reason:+ | $reason}" >> "$TRACE_LOG" 2>/dev/null || true
 }
 
-ALLOW='{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}'
-
 if [[ "${SUPERPOWERS_ROUTING_GUARD:-1}" == "0" ]]; then
     trace "?" "skip" "guard=0"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
-trap 'trace "?" "error" "trap-ERR"; echo "$ALLOW"; exit 0' ERR
+trap 'trace "?" "error" "trap-ERR"; exit 0' ERR
 
 INPUT=$(cat)
 
@@ -60,26 +60,41 @@ INPUT=$(cat)
 # Trailing `tr -d '\r'` strips the CRLF that native Windows jq/python3
 # emit (no-op elsewhere); `exit "${PIPESTATUS[N]}"` re-exports the
 # producer's exit status so the fail-open fallbacks keep firing.
-FIELDS=$(echo "$INPUT" | jq -r '[(.tool_name // ""), (.cwd // ""), (.transcript_path // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+# printf, not echo: where echo expands backslash escapes (POSIX-mode bash on
+# macOS, xpg_echo) a JSON "\n" turns into a raw newline and jq fails (#48).
+FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.cwd // ""), (.transcript_path // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 { IFS= read -r TOOL_NAME; IFS= read -r CWD; IFS= read -r TRANSCRIPT_PATH; } <<< "$FIELDS" || true
 
-[[ "$TOOL_NAME" != "AskUserQuestion" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; echo "$ALLOW"; exit 0; }
+[[ "$TOOL_NAME" != "AskUserQuestion" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; exit 0; }
 
 # Locate routing file: project first, then user-level default. First found wins.
 [[ -z "$CWD" ]] && CWD="$PWD"
-ROUTING_FILE="$CWD/docs/superpowers/model-routing.json"
+# Folders that can hold project settings. Without project-lookup only the
+# user-level settings apply.
+case "$0" in
+    */*|*\\*) SCRIPT_DIR="${0%[/\\]*}" ;;
+    *) SCRIPT_DIR="." ;;
+esac
+find_project_path() { project_path=""; return 1; }
+if [[ -r "$SCRIPT_DIR/project-lookup" ]]; then
+    # shellcheck source=/dev/null
+    . "$SCRIPT_DIR/project-lookup"
+    list_project_dirs "$CWD" "${CLAUDE_PROJECT_DIR:-}"
+fi
+ROUTING_FILE=""
+if find_project_path docs/superpowers/model-routing.json; then ROUTING_FILE="$project_path"; fi
 if [[ ! -f "$ROUTING_FILE" ]]; then
     ROUTING_FILE="$HOME/.claude/superpowers/model-routing.json"
 fi
 
 if [[ ! -f "$ROUTING_FILE" ]]; then
     trace "?" "skip" "no-routing-file"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 [[ -z "$TRANSCRIPT_PATH" || ! -f "$TRANSCRIPT_PATH" ]] && {
     trace "?" "skip" "no-transcript"
-    echo "$ALLOW"; exit 0
+    exit 0
 }
 
 # Walk the transcript to determine armed state.
@@ -88,16 +103,25 @@ fi
 # disarm_pos: last position of an execution signal (subagent-driven-development /
 #             executing-plans / execute-plan Skill tool_use, matching user messages,
 #             OR a prior compliant handoff AskUserQuestion with both required option labels)
-# last_taskcreate_pos: position of the most recent TaskCreate tool_use. Armed
-#             requires it AFTER arm_pos — a stale TaskCreate from an earlier,
+# last_taskwrite_pos: position of the most recent plan-task write: a TaskCreate
+#             tool_use, or a TaskUpdate carrying a non-empty description (since
+#             the brainstorming skill started creating the tasks upfront,
+#             writing-plans refines them with TaskUpdate instead of recreating
+#             them — a description-carrying update IS the plan taking shape).
+#             Status/dependency/owner/subject-only updates do not count. Armed
+#             requires it AFTER arm_pos — a stale write from an earlier,
 #             already-handed-off plan cycle must not arm the guard again when
 #             writing-plans is re-invoked for a second plan in the same session.
 # handled_pos: last position that shows the handoff is over, even when no
 #             execution skill was invoked (the skill may already be loaded from
 #             an earlier plan): an Agent tool_use, a TaskUpdate to in_progress,
 #             or an error tool_result carrying this guard's denial text. It only
-#             counts AFTER the last TaskCreate: exploration agents run before
-#             the plan's tasks exist, and a new TaskCreate starts a new plan.
+#             counts AFTER the last plan-task write: exploration agents run
+#             before the plan's tasks exist, and a new plan-task write starts a
+#             new plan. Corollary: a description-carrying TaskUpdate after a
+#             handled signal does not move last_taskwrite_pos — once work has
+#             started, a mid-build refinement to a task description must not
+#             re-arm the handoff.
 #             The denial rule means a misplaced handoff menu is still corrected
 #             once, while an unrelated question is held up once at most.
 #
@@ -116,7 +140,7 @@ path = sys.argv[1]
 
 # Pre-filter: every signal this scan reacts to lives on a line containing one
 # of these literals. Tool_use signals always carry the tool name
-# ("Skill"/"TaskCreate"/"AskUserQuestion"); every user-message signal string
+# ("Skill"/"TaskCreate"/"TaskUpdate"/"AskUserQuestion"); every user-message signal string
 # starts with "superpowers-extended-cc:". One compiled-regex search per line
 # is the cheapest formulation that needs no per-line Python overhead.
 SIG = re.compile(b"Skill|TaskCreate|TaskUpdate|AskUserQuestion|\"Agent\"|superpowers-extended-cc:|EXECUTION HANDOFF VIOLATION")
@@ -132,7 +156,7 @@ except Exception:
 
 arm_pos = None
 disarm_pos = None
-last_taskcreate_pos = None
+last_taskwrite_pos = None
 handled_pos = None
 
 def extract_text(content_val):
@@ -176,13 +200,30 @@ with f:
 
                 # TaskCreate (compared against arm_pos at the end)
                 if name == "TaskCreate":
-                    last_taskcreate_pos = pos
+                    last_taskwrite_pos = pos
 
-                # Execution artefacts (compared against last_taskcreate_pos at the end)
+                # Since the brainstorming skill started creating the plan tasks
+                # upfront, writing-plans refines them with TaskUpdate. An update
+                # that carries a non-empty description IS plan-task creation for
+                # arming purposes - UNLESS work on the plan has already started:
+                # when a plan-task write already happened since the last
+                # writing-plans signal and a handled signal (Agent dispatch,
+                # in_progress update, or an earlier denial) came after that
+                # write, this update is a mid-build refinement and must not
+                # re-arm the guard.
+                if (name == "TaskUpdate" and inp.get("description")
+                        and not (arm_pos is not None
+                                 and last_taskwrite_pos is not None
+                                 and last_taskwrite_pos > arm_pos
+                                 and handled_pos is not None
+                                 and handled_pos > last_taskwrite_pos)):
+                    last_taskwrite_pos = pos
+
+                # Execution artefacts (compared against last_taskwrite_pos at the end)
                 if name == "Agent" or (name == "TaskUpdate" and inp.get("status") == "in_progress"):
                     handled_pos = pos
 
-                # Execution disarm signals — Skill tool_use
+                # Execution disarm signals - Skill tool_use
                 if name == "Skill":
                     skill_val = inp.get("skill", "") or ""
                     if (skill_val in ("subagent-driven-development", "executing-plans", "execute-plan")
@@ -241,14 +282,14 @@ with f:
                 disarm_pos = pos
 
 # armed iff: arm_pos set AND (no disarm OR disarm before arm)
-#            AND the most recent TaskCreate came after the most recent arm
-#            AND nothing after that TaskCreate shows the handoff point is handled
+#            AND the most recent plan-task write came after the most recent arm
+#            AND nothing after that write shows the handoff point is handled
 armed = (
     arm_pos is not None
     and (disarm_pos is None or disarm_pos < arm_pos)
-    and last_taskcreate_pos is not None
-    and last_taskcreate_pos > arm_pos
-    and (handled_pos is None or handled_pos < last_taskcreate_pos)
+    and last_taskwrite_pos is not None
+    and last_taskwrite_pos > arm_pos
+    and (handled_pos is None or handled_pos < last_taskwrite_pos)
 )
 
 print(("true" if armed else "false") + "\n" + str(arm_pos))
@@ -259,14 +300,14 @@ SCAN_RESULT=$(python3 -c "$PY_SCAN" "$TRANSCRIPT_PATH" 2>/dev/null | tr -d '\r';
 
 if [[ "$ARMED" != "true" ]]; then
     trace "?" "not-armed" "arm_pos=${ARM_POS:-null}"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # Armed — inspect this call's questions[0]. Two jq passes (was five); the
 # label fallback is evaluated per option element so a mixed label/text list
 # no longer drops the fallback keys.
-Q0_QUESTION=$(echo "$INPUT" | jq -r '.tool_input.questions[0].question // ""' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
-OPTIONS_LABELS=$(echo "$INPUT" | jq -r '.tool_input.questions[0].options // [] | .[] | (.label // .text // .value // empty)' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+Q0_QUESTION=$(printf '%s\n' "$INPUT" | jq -r '.tool_input.questions[0].question // ""' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+OPTIONS_LABELS=$(printf '%s\n' "$INPUT" | jq -r '.tool_input.questions[0].options // [] | .[] | (.label // .text // .value // empty)' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 
 # Check for the two required label strings.
 HAS_SUBAGENT=0
@@ -280,7 +321,8 @@ done <<< "$OPTIONS_LABELS"
 
 if [[ "$HAS_SUBAGENT" == "1" && "$HAS_PARALLEL" == "1" ]]; then
     # A "parallelSession" key in the routing file allows only its own separate-session option.
-    FORCED=$(jq -r '.parallelSession // empty' "$ROUTING_FILE" 2>/dev/null | tr -d '\r')
+    # Read on stdin: native Windows jq cannot open a Git Bash path that holds brackets.
+    FORCED=$(jq -r '.parallelSession // empty' 2>/dev/null < "$ROUTING_FILE" | tr -d '\r')
     DROP=""
     while IFS= read -r lbl; do
         case "$FORCED|$lbl" in
@@ -368,7 +410,7 @@ PYEOF
     if [[ -n "$CTX_PCT" && -n "$RECOMMENDED" ]]; then
         if [[ "$RECOMMENDED" == "subagent" && "$CTX_PCT" -ge "$CTX_PCT_LIMIT" && "$CTX_KNOWN" != "1" ]]; then
             trace "?" "handoff-compliant" "window unproven, ctx=${CTX_PCT}% of 200k or less of 1M, rec=subagent"
-            echo "$ALLOW"; exit 0
+            exit 0
         fi
         if [[ "$RECOMMENDED" == "subagent" && "$CTX_PCT" -ge "$CTX_PCT_LIMIT" ]]; then
             trace "?" "block" "ctx=${CTX_PCT}% >= ${CTX_PCT_LIMIT}%, subagent recommended"
@@ -410,13 +452,13 @@ PYEOF
         fi
     fi
     trace "?" "handoff-compliant" "labels ok, ctx=${CTX_PCT:-n/a}% rec=${RECOMMENDED:-none}"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # Escape hatch: legitimate mid-plan clarification question.
 if [[ "$Q0_QUESTION" == *"CLARIFICATION"* ]]; then
     trace "?" "clarification-escape" "CLARIFICATION token in question"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 trace "?" "block" "armed=true, required labels missing"

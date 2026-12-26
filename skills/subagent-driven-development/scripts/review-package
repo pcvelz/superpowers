@@ -5,60 +5,123 @@
 # tasks intact.
 #
 # Usage: review-package [-C DIR] PLAN_FILE BASE HEAD [OUTFILE]
+#        review-package [-C DIR] --uncommitted PLAN_FILE BASE [OUTFILE]
+# --uncommitted packages what changed between BASE and the working tree as it
+# is now (see worktree-snapshot). BASE is a commit or a snapshot id; the
+# snapshot id it prints is the BASE of a re-review.
 # Default OUTFILE: <repo-root>/.superpowers/sdd/<plan-basename>/review-<base7>..<head7>.diff
-# (named per range, so a re-review after fixes gets a distinct fresh file).
+# (named per range, so a re-review after fixes gets a distinct fresh file;
+# with --uncommitted, <head7> is the snapshot's).
 # The repository is the one sdd-repo names; -C DIR runs as if started in DIR,
 # as in sdd-workspace.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
-if [ "${1:-}" = "-C" ]; then
-  [ -d "${2:-}" ] || { echo "bad -C directory: ${2:-}" >&2; exit 2; }
-  cd "$2"
-  shift 2
-fi
+uncommitted=false
+while :; do
+  case "${1:-}" in
+    -C)
+      [ -d "${2:-}" ] || { echo "bad -C directory: ${2:-}" >&2; exit 2; }
+      cd "$2"
+      shift 2
+      ;;
+    --uncommitted)
+      uncommitted=true
+      shift
+      ;;
+    *) break ;;
+  esac
+done
 
-if [ $# -lt 3 ] || [ $# -gt 4 ]; then
+# PLAN_FILE and BASE, plus HEAD for a commit range; OUTFILE is optional.
+required=3
+[ "$uncommitted" = false ] || required=2
+if [ $# -lt "$required" ] || [ $# -gt $((required + 1)) ]; then
   echo "usage: review-package [-C DIR] PLAN_FILE BASE HEAD [OUTFILE]" >&2
+  echo "       review-package [-C DIR] --uncommitted PLAN_FILE BASE [OUTFILE]" >&2
   exit 2
 fi
 
 plan=$1
 base=$2
-head=$3
-[ -f "$plan" ] || { echo "no such plan file: $plan" >&2; exit 2; }
 
 # Invoke via bash rather than direct exec: some extractors (Python zipfile)
 # strip Unix exec bits when unpacking marketplace packages (#2040).
 repo=$("${BASH:-bash}" "$here/sdd-repo" --with-commit)
 
-git -C "$repo" rev-parse --verify --quiet "$base" >/dev/null || { echo "bad BASE: $base" >&2; exit 2; }
-git -C "$repo" rev-parse --verify --quiet "$head" >/dev/null || { echo "bad HEAD: $head" >&2; exit 2; }
-
-# Range guards (exit 3): a wrong-branch HEAD yields a range that is empty or
-# not rooted at BASE; either would silently produce a bogus review package.
-git -C "$repo" merge-base --is-ancestor "$base" "$head" || { echo "HEAD is not a descendant of BASE: ${base}..${head}" >&2; exit 3; }
-[ "$(git -C "$repo" rev-list --count "${base}..${head}")" -gt 0 ] || { echo "empty commit range: ${base}..${head}" >&2; exit 3; }
-
-if [ $# -eq 4 ]; then
-  out=$4
-else
+# Resolve/validate deleted plans via sdd-workspace before range guards, even
+# when an explicit OUTFILE is passed (#2630).
+dir=""
+if [ ! -f "$plan" ]; then
   dir=$("${BASH:-bash}" "$here/sdd-workspace" "$plan")
-  out="$dir/review-$(git -C "$repo" rev-parse --short "$base")..$(git -C "$repo" rev-parse --short "$head").diff"
+fi
+
+if [ "$uncommitted" = true ]; then
+  base_tree=$(git -C "$repo" rev-parse --verify --quiet "${base}^{tree}" 2>/dev/null) || { echo "bad BASE: $base" >&2; exit 2; }
+  # A snapshot id is a tree, so it has no commit and no ancestry to check.
+  base_commit=$(git -C "$repo" rev-parse --verify --quiet "${base}^{commit}" 2>/dev/null) || base_commit=""
+  if [ -n "$base_commit" ]; then
+    git -C "$repo" merge-base --is-ancestor "$base_commit" HEAD || { echo "HEAD is not a descendant of BASE: ${base}" >&2; exit 3; }
+  fi
+  snapshot=$("${BASH:-bash}" "$here/worktree-snapshot" -C "$repo")
+  [ "$snapshot" != "$base_tree" ] || { echo "no changes since BASE: ${base}" >&2; exit 3; }
+
+  from=${base_commit:-$base_tree}
+  to=$snapshot
+  title="${base}..working tree (snapshot ${snapshot})"
+  if [ -z "$base_commit" ]; then
+    # A tree does not say which commit it was taken on.
+    commits="(not listed - BASE is a snapshot)"
+  else
+    commits=$(git -C "$repo" log --oneline "${base_commit}..HEAD")
+    commits=${commits:-"(none - everything is uncommitted)"}
+  fi
+else
+  head=$3
+  git -C "$repo" rev-parse --verify --quiet "${base}^{commit}" >/dev/null || { echo "bad BASE: $base" >&2; exit 2; }
+  git -C "$repo" rev-parse --verify --quiet "${head}^{commit}" >/dev/null || { echo "bad HEAD: $head" >&2; exit 2; }
+
+  # Range guards (exit 3): a wrong-branch HEAD yields a range that is empty or
+  # not rooted at BASE; either would silently produce a bogus review package.
+  git -C "$repo" merge-base --is-ancestor "$base" "$head" || { echo "HEAD is not a descendant of BASE: ${base}..${head}" >&2; exit 3; }
+  [ "$(git -C "$repo" rev-list --count "${base}..${head}")" -gt 0 ] || { echo "empty commit range: ${base}..${head} - if the work is uncommitted, run review-package --uncommitted PLAN_FILE BASE and write \"working tree\" instead of a commit range in the ledger; if it was committed, HEAD is on the wrong branch" >&2; exit 3; }
+
+  from=$base
+  to=$head
+  title="${base}..${head}"
+fi
+
+if [ $# -gt "$required" ]; then
+  # OUTFILE is the last argument.
+  out=${!#}
+else
+  if [ -z "$dir" ]; then
+    dir=$("${BASH:-bash}" "$here/sdd-workspace" "$plan")
+  fi
+  out="$dir/review-$(git -C "$repo" rev-parse --short "$from")..$(git -C "$repo" rev-parse --short "$to").diff"
 fi
 
 {
-  echo "# Review package: ${base}..${head}"
+  echo "# Review package: ${title}"
   echo
   echo "## Commits"
-  git -C "$repo" log --oneline "${base}..${head}"
+  if [ "$uncommitted" = true ]; then
+    printf '%s\n' "$commits"
+  else
+    git -C "$repo" log --format=medium "${base}..${head}"
+  fi
   echo
   echo "## Files changed"
-  git -C "$repo" diff --stat "${base}..${head}"
+  git -C "$repo" diff --stat "$from" "$to"
   echo
   echo "## Diff"
-  git -C "$repo" diff -U10 "${base}..${head}"
+  git -C "$repo" diff -U10 "$from" "$to"
 } > "$out"
 
-commits=$(git -C "$repo" rev-list --count "${base}..${head}")
-echo "wrote ${out}: ${commits} commit(s), $(wc -c < "$out" | tr -d ' ') bytes"
+size=$(wc -c < "$out" | tr -d ' ')
+if [ "$uncommitted" = true ]; then
+  echo "wrote ${out}: uncommitted work, ${size} bytes"
+  echo "snapshot: ${snapshot}"
+else
+  echo "wrote ${out}: $(git -C "$repo" rev-list --count "${base}..${head}") commit(s), ${size} bytes"
+fi

@@ -240,7 +240,7 @@ Watch the trace log while a tagged task closes: `tail -F /tmp/claude-hooks/user-
 
 *Full design: [`docs/model-routing-flow.md`](docs/model-routing-flow.md). This section is the short version.*
 
-This flow addresses a cost problem that got worse with the most expensive models (Opus, Fable). `subagent-driven-development` starts three subagents per task, an implementer and two reviewers, plus more for fixes. By default every one of them runs on the session model. On a top-tier session, a ten-task plan means more than thirty top-tier subagents, while a cheaper model could do most of that work when the plan is written well. Prompt caching does not help here: it makes input cheaper, but most of the cost is the output each subagent writes. Routing lowers the price per token of those subagents. It does not set token budgets or spending limits.
+This flow addresses a cost problem that got worse with the most expensive models (Opus, Fable). `subagent-driven-development` starts two subagents per task, an implementer and a reviewer, plus more for fixes. By default every one of them runs on the session model. On a top-tier session, a ten-task plan means more than twenty top-tier subagents, while a cheaper model could do most of that work when the plan is written well. Prompt caching does not help here: it makes input cheaper, but most of the cost is the output each subagent writes. Routing lowers the price per token of those subagents. It does not set token budgets or spending limits.
 
 **The whole flow is opt-in, with a single switch: `docs/superpowers/model-routing.json` in your project.** The hooks come with the plugin but do nothing until that file exists; without it, the plugin behaves exactly as without routing. There are no settings to edit and no hooks to register.
 
@@ -253,7 +253,7 @@ Instructions in a skill are not enough, because Claude skips them when a session
 | **Session notice** (`session-start` hook) | Session start | When the routing file exists, the tier rules and your mapping are added to the context, so Claude knows them from the first message. |
 | **Plan gate** (`pre-taskcreate-model-tier` hook) | Every `TaskCreate` | Blocks a plan task without a valid `"modelTier"` in its `json:metadata` block. Once a plan skill has run in the session, this includes tasks that look like plan tasks but have no block at all. The block message contains the full tier table, so Claude can fix the task and create it again straight away. |
 | **Dispatch gate** (`pre-agent-model-routing` hook) | Every `Agent` dispatch | While tasks with a tier are in progress, it allows their tier models and the `standard` model for reviewers. Anything else is blocked, with the correct model for each role in the message. A `"model"` set in a task's metadata overrides its tier, see [Enforce per-task LLM/dispatch requirements](#enforce-per-task-llmdispatch-requirements). |
-| **Handoff guard** (`pre-askuser-handoff-guard` hook) | After `writing-plans` creates tasks | Allows an `AskUserQuestion` only if it offers the two required options ("Subagent-Driven (this session)" and "Parallel Session (separate)"), or has the word `CLARIFICATION` in the question. This stops Claude from asking its own question that skips the choice of how to run the plan. |
+| **Handoff guard** (`pre-askuser-handoff-guard` hook) | After `writing-plans` runs and the plan tasks take shape (created, or refined with a description-bearing `TaskUpdate`) | Allows an `AskUserQuestion` only if it offers the two required options ("Subagent-Driven (this session)" and "Parallel Session (separate)"), or has the word `CLARIFICATION` in the question. This stops Claude from asking its own question that skips the choice of how to run the plan. |
 
 If one of the three gates hits an error, it lets the action through, so a broken file never blocks your session. `SUPERPOWERS_ROUTING_GUARD=0` turns all three off.
 
@@ -281,12 +281,12 @@ Create `docs/superpowers/model-routing.json` in your project:
 - `"inherit"` means that tier runs on the session model.
 - Setting all three tiers to the same model runs every task on that model.
 - Delete the file to switch routing off. The gates stop at once, and the tiers already in your tasks stay as metadata that does nothing.
-- **Effort per tier:** an `"effort"` key sets the thinking effort for each tier, for example `{"mechanical": "low", "standard": "medium", "frontier": "inherit"}`. Without the key, Claude gets that same map as a recommendation. It is advice only unless you add `"enforceEffort": true`; the dispatch gate then checks effort through agent definitions that set it, and `/superpowers-extended-cc:onboard` writes those for you. See the [design doc](docs/model-routing-flow.md) for the details.
+- **Effort per tier:** an `"effort"` key sets the thinking effort for each tier, for example `{"mechanical": "low", "standard": "medium", "frontier": "inherit"}`. Without the key, Claude gets that same map as a recommendation. It is advice only unless you add `"enforceEffort": true`; the dispatch gate then checks the `effort` parameter of the call, else the effort set by its agent definition, and `/superpowers-extended-cc:onboard` writes effort-pinned definitions for you. See the [design doc](docs/model-routing-flow.md) for the details.
 - **For all projects:** put the file at `~/.claude/superpowers/model-routing.json` instead. It applies to every project without its own file. The project file is checked first, then the user file, and the first one found is used as a whole; the two are not merged. To switch routing off in one project while a user file exists, give that project a file with `"inherit"` for all three tiers.
 
 ### Role assignments when routing is on
 
-Implementers, and the subagents sent to fix their work, run at their task's tier. The spec and code-quality reviewers run at `standard`: checking work against written criteria does not need the top model, and reviews write a lot of output, which is the expensive part. The final review of the whole plan runs after every task is done. No task is in progress then, so the dispatch gate does not apply, and it should run on the session model: one top-tier review per plan. When an implementer reports BLOCKED and needs more reasoning, move the task one tier up and write that change into its metadata. Never move a task down without saying so.
+Implementers, and the subagents sent to fix their work, run at their task's tier. The task reviewers run at `standard`: checking work against written criteria does not need the top model, and reviews write a lot of output, which is the expensive part. The final review of the whole plan runs after every task is done. No task is in progress then, so the dispatch gate does not apply, and it should run on the most capable available model, named explicitly: one top-tier review per plan. When an implementer reports BLOCKED and needs more reasoning, move the task one tier up and write that change into its metadata. Never move a task down without saying so.
 
 ## Workflow Configuration (optional)
 
@@ -564,7 +564,7 @@ See the header of `hooks/examples/pre-agent-task-dispatch-validate.sh` for the t
 
 ### Force Subagent Evidence on Return
 
-Optional `PostToolUse` hook on `Agent` that fires the moment a subagent's `tool_result` arrives, before the coordinator absorbs it and reports upward. If the in_progress task carries `requireEvidenceTokens` (multi-axis evidence requirement) or the `requireABCompare: true` shortcut, the hook checks that the subagent's report contains at least one token from each axis. Missing axes → block with stderr naming them, forcing immediate re-dispatch rather than "looks good" at close time.
+Optional `PostToolUse` hook on `Agent` that fires the moment a subagent's `tool_result` arrives, before the coordinator absorbs it and reports upward. If the in_progress task carries `requireEvidenceTokens` (multi-axis evidence requirement) or the `requireABCompare: true` shortcut, the hook checks that the subagent's report contains at least one token from each axis. Missing axes → block with stderr naming them, forcing immediate re-dispatch rather than "looks good" at close time. Only reports that a foreground subagent returns as text are checked. A background launch, and a report sent through `SubagentHandback` in auto mode, do not carry the report text.
 
 When the task has no evidence requirement in metadata, the hook passes silently.
 
@@ -592,13 +592,13 @@ See the header of `hooks/examples/post-agent-return-validate.sh` for the metadat
 
 ### Hook trace log
 
-All three user-gate hooks (post-complete revalidate, stop revalidate, pre-blockedby enforce) write one-line decision traces to `/tmp/claude-hooks/user-gate-trace.log` (override via `SUPERPOWERS_USERGATE_TRACE_LOG`). Tail during development with:
+Five of the optional hooks (post-complete revalidate, stop revalidate, pre-blockedby enforce, dispatch validate, return validate) and the gates that ship with the plugin write one-line decision traces to `/tmp/claude-hooks/user-gate-trace.log` (override via `SUPERPOWERS_USERGATE_TRACE_LOG`). Tail during development with:
 
 ```
 tail -F /tmp/claude-hooks/user-gate-trace.log
 ```
 
-Each line is pipe-separated: `TIMESTAMP | hook-name | task=N | event | reason`. Events include `enter`, `skip`, `parsed`, `scanned`, `pass`, `block`, `error`. Skip reasons identify the short-circuit (e.g. `tool=Bash`, `status=pending`, `superpowers-active`, `guard=0`). This is the fastest way to see why a hook did or did not fire on a specific task.
+Each line is pipe-separated: `TIMESTAMP | hook-name | task=N | event | reason`. Events include `enter`, `skip`, `parsed`, `scanned`, `pass`, `block`, `error`. Skip reasons identify the short-circuit (e.g. `tool=Bash`, `status=pending`, `no-routing-file`, `guard=0`). This is the fastest way to see why a hook did or did not fire on a specific task.
 
 ### Block Low-Context Stop Excuses
 

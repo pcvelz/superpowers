@@ -24,15 +24,13 @@ trace() {
         "${reason:+ | $reason}" >> "$TRACE_LOG" 2>/dev/null || true
 }
 
-ALLOW='{"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}'
-
 # 1. Kill switch.
 if [[ "${SUPERPOWERS_ROUTING_GUARD:-1}" == "0" ]]; then
     trace "?" "skip" "guard=0"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
-trap 'trace "?" "error" "trap-ERR"; echo "$ALLOW"; exit 0' ERR
+trap 'trace "?" "error" "trap-ERR"; exit 0' ERR
 
 INPUT=$(cat)
 
@@ -45,39 +43,55 @@ INPUT=$(cat)
 #    Trailing `tr -d '\r'` strips the CRLF that native Windows jq/python3
 #    emit (no-op elsewhere); `exit "${PIPESTATUS[N]}"` re-exports the
 #    producer's exit status so the fail-open fallbacks keep firing.
-FIELDS=$(echo "$INPUT" | jq -r '[(.tool_name // ""), (.cwd // ""), (.tool_input.subject // "?"), (.transcript_path // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+# printf, not echo: where echo expands backslash escapes (POSIX-mode bash on
+# macOS, xpg_echo) a JSON "\n" turns into a raw newline and jq fails (#48).
+FIELDS=$(printf '%s\n' "$INPUT" | jq -r '[(.tool_name // ""), (.cwd // ""), (.tool_input.subject // "?"), (.transcript_path // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 { IFS= read -r TOOL_NAME; IFS= read -r CWD; IFS= read -r SUBJECT; IFS= read -r TRANSCRIPT_PATH; } <<< "$FIELDS" || true
 
-[[ "$TOOL_NAME" != "TaskCreate" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; echo "$ALLOW"; exit 0; }
+[[ "$TOOL_NAME" != "TaskCreate" ]] && { trace "?" "skip" "tool=$TOOL_NAME"; exit 0; }
 
 # 3. Locate routing file: project first, then user-level default. First found wins.
 CWD="${CWD:-$PWD}"
-ROUTING_FILE="$CWD/docs/superpowers/model-routing.json"
+# Folders that can hold project settings. Without project-lookup only the
+# user-level settings apply.
+case "$0" in
+    */*|*\\*) SCRIPT_DIR="${0%[/\\]*}" ;;
+    *) SCRIPT_DIR="." ;;
+esac
+find_project_path() { project_path=""; return 1; }
+if [[ -r "$SCRIPT_DIR/project-lookup" ]]; then
+    # shellcheck source=/dev/null
+    . "$SCRIPT_DIR/project-lookup"
+    list_project_dirs "$CWD" "${CLAUDE_PROJECT_DIR:-}"
+fi
+ROUTING_FILE=""
+if find_project_path docs/superpowers/model-routing.json; then ROUTING_FILE="$project_path"; fi
 if [[ ! -f "$ROUTING_FILE" ]]; then
     ROUTING_FILE="$HOME/.claude/superpowers/model-routing.json"
 fi
 
 if [[ ! -f "$ROUTING_FILE" ]]; then
     trace "?" "skip" "no-routing-file"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
-# Verify routing file is parseable (fail-open if not).
-if ! jq empty "$ROUTING_FILE" 2>/dev/null; then
+# Verify routing file is parseable (fail-open if not). Read on stdin: native
+# Windows jq cannot open a Git Bash path that holds brackets.
+if ! jq empty 2>/dev/null < "$ROUTING_FILE"; then
     trace "?" "skip" "routing-file-unparseable"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # 4. Extract tool_input.description; fence-less tasks are allowed ONLY when
 #    they are not plan-shaped. A plan-shaped task without a fence is the
 #    known bypass: a plan whose tasks are all fence-less "Phase N.M:" subjects
 #    sails past the gate and leaves the whole routing chain inert.
-DESCRIPTION=$(echo "$INPUT" | jq -r '.tool_input.description // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+DESCRIPTION=$(printf '%s\n' "$INPUT" | jq -r '.tool_input.description // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 
 # Native tool_input.metadata stands in for the fence when there is none.
-NATIVE_METADATA=$(echo "$INPUT" | jq -c '.tool_input.metadata // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
+NATIVE_METADATA=$(printf '%s\n' "$INPUT" | jq -c '.tool_input.metadata // empty' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}")
 HAS_NATIVE_METADATA=""
-if [[ -n "$NATIVE_METADATA" && "$NATIVE_METADATA" != "null" ]] && echo "$NATIVE_METADATA" | jq -e 'type == "object"' >/dev/null 2>&1; then
+if [[ -n "$NATIVE_METADATA" && "$NATIVE_METADATA" != "null" ]] && printf '%s\n' "$NATIVE_METADATA" | jq -e 'type == "object"' >/dev/null 2>&1; then
     HAS_NATIVE_METADATA=1
 fi
 
@@ -108,7 +122,7 @@ if [[ -z "$HAS_FENCE" && -z "$HAS_NATIVE_METADATA" ]]; then
 
     if [[ -z "$PLAN_SHAPED" ]]; then
         trace "?" "skip" "no-metadata-fence subject=$SUBJECT"
-        echo "$ALLOW"; exit 0
+        exit 0
     fi
 
     # Plan shape alone is not enough: numbered "Step N:" checklists are common
@@ -181,7 +195,7 @@ print("yes" if pending else "no")
     fi
     if [[ "$IN_PLAN_FLOW" != "yes" ]]; then
         trace "?" "skip" "plan-shaped-outside-plan-flow signal=$PLAN_SHAPED subject=$SUBJECT"
-        echo "$ALLOW"; exit 0
+        exit 0
     fi
 
     trace "?" "block" "plan-shaped-without-fence signal=$PLAN_SHAPED subject=$SUBJECT"
@@ -226,37 +240,35 @@ fi
 
 if [[ -z "$FENCE_JSON" ]]; then
     trace "?" "skip" "fence-extract-failed subject=$SUBJECT"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # Parse + extract model/modelTier in ONE jq pass (was a jq-empty validation
 # plus two extraction spawns). Unparseable fence JSON, or a fence whose top
 # level is not an object (indexing errors), fails the call → explicit
 # fail-open, same observable behavior as before.
-PINTIER=$(echo "$FENCE_JSON" | jq -r '[(.model // ""), (.modelTier // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}") || {
+PINTIER=$(printf '%s\n' "$FENCE_JSON" | jq -r '[(.model // ""), (.modelTier // "")] | map(tostring | gsub("\\r|\\n"; " ")) | .[]' 2>/dev/null | tr -d '\r'; exit "${PIPESTATUS[1]}") || {
     trace "?" "skip" "fence-unparseable subject=$SUBJECT"
-    echo "$ALLOW"; exit 0
+    exit 0
 }
 { IFS= read -r MODEL_PIN; IFS= read -r MODEL_TIER; } <<< "$PINTIER" || true
 
 # 6. Concrete model pin → allow (pin overrides tier).
 if [[ -n "$MODEL_PIN" ]]; then
     trace "?" "pass" "pin-present model=$MODEL_PIN subject=$SUBJECT"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # 7. Valid modelTier present → allow.
 if [[ "$MODEL_TIER" == "mechanical" || "$MODEL_TIER" == "standard" || "$MODEL_TIER" == "frontier" ]]; then
     trace "?" "pass" "tier-ok tier=$MODEL_TIER subject=$SUBJECT"
-    echo "$ALLOW"; exit 0
+    exit 0
 fi
 
 # 8. Missing or invalid modelTier → BLOCK.
 if [[ -z "$MODEL_TIER" ]]; then
-    PROBLEM="none"
     PROBLEM_DESC="has none"
 else
-    PROBLEM="invalid value '$MODEL_TIER'"
     PROBLEM_DESC="has invalid value '$MODEL_TIER'"
 fi
 

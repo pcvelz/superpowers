@@ -92,11 +92,11 @@ next_id = 1
 # Track line indices for the scan window below: where the most recent
 # in_progress status change occurred for this taskId, and all assistant-text
 # messages. If evidence already appears between in_progress and the close,
-# the hook should NOT re-fire — that is what "already validated" means.
+# the hook should NOT re-fire - that is what "already validated" means.
 last_inprogress_idx = -1
-text_indices = []  # list of (line_idx, text) — assistant text messages
-user_text_indices = []  # list of (line_idx, text) — only true user messages, not tool_results
-tool_result_indices = []  # list of (line_idx, text) — tool_result content (subagent reports, Bash output)
+text_indices = []  # list of (line_idx, text) - assistant text messages
+user_text_indices = []  # list of (line_idx, text) - only true user messages, not tool_results
+tool_result_indices = []  # list of (line_idx, text) - tool_result content (subagent reports, Bash output)
 
 # Hard mode (PreToolUse) counts only a real human turn. Injected reminders,
 # hook feedback and messages from other agents are user-type entries too.
@@ -127,11 +127,38 @@ def note_human(idx, entry, content):
             break
 
 try:
-    with open(path) as f:
+    # errors="replace": one bad byte must harm only its own line, never
+    # poison the whole read (a text-mode UnicodeDecodeError would fail-open
+    # the hook for the rest of the session).
+    with open(path, encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
 except Exception:
     print(json.dumps({}))
     sys.exit(0)
+
+# Native ids come from the "Task #N created successfully" result: a TaskCreate
+# that a hook blocked has none and created no task. With no such result at all
+# (synthetic fixtures), ids are 1..N in creation order.
+create_uses, real_id = set(), {}
+for line in lines:
+    if "TaskCreate" not in line and "created successfully" not in line:
+        continue
+    try:
+        for c in json.loads(line)["message"]["content"]:
+            if not isinstance(c, dict):
+                continue
+            if c.get("type") == "tool_use" and c.get("name") == "TaskCreate":
+                create_uses.add(c.get("id"))
+            elif (c.get("type") == "tool_result" and not c.get("is_error")
+                  and c.get("tool_use_id") in create_uses):
+                body = c.get("content")
+                if isinstance(body, list):
+                    body = " ".join(b.get("text", "") for b in body if isinstance(b, dict))
+                m = re.search(r"Task #(\d+) created successfully", str(body))
+                if m:
+                    real_id[c.get("tool_use_id")] = m.group(1)
+    except Exception:
+        continue
 
 for idx, line in enumerate(lines):
     try:
@@ -194,7 +221,7 @@ for idx, line in enumerate(lines):
         if name == "AskUserQuestion" and c.get("id"):
             ask_use_idx[c.get("id")] = idx
         if name == "TaskCreate":
-            if str(next_id) == task_id:
+            if (real_id.get(c.get("id")) if real_id else str(next_id)) == task_id:
                 create_idx = idx
                 description = inp.get("description", "") or ""
                 subject = inp.get("subject", "") or ""
@@ -269,14 +296,14 @@ out["human_in_window"] = last_inprogress_idx >= 0 and any(
 
 # Agent-last-output assessment: catches "verified / tested / passed / result /
 # works / completed" style signals. Scans assistant text AND tool_result content
-# in the window — subagent reports arrive as tool_result entries, and a close
+# in the window - subagent reports arrive as tool_result entries, and a close
 # right after a successful subagent return would otherwise look silent.
 assess_re = re.compile(
     r"\b(verified|confirmed|tested|checked|passed|success|succeeded|result|output|works?|working"
     r"|acceptance|criterion|criteria|proven|observed|shows?|displayed|returned|exit\s*0|all\s+green"
     r"|done|complete|built|created|written|wrote"
     # Issue #19: legitimate assessment vocabulary the original list omitted.
-    # Multi-character / low-ambiguity tokens only — bare singles like
+    # Multi-character / low-ambiguity tokens only - bare singles like
     # read|run|ran|noted|applied|called are deliberately excluded because
     # they appear in non-assessment narration ("I will read the file",
     # "run it later", "as noted above") and would let silent closes pass.
@@ -318,7 +345,7 @@ if not out["agent_last_assessment"]:
             break
 
 # Note (issue #19): a digit+word-count fallback ("structured narration counts
-# as assessment") was prototyped here and removed after adversarial testing —
+# as assessment") was prototyped here and removed after adversarial testing -
 # deferral closes with incidental digits ("task 1 of 5 out of the way, moving
 # on") passed it, inverting the purpose of this hook. Keyword vocabulary plus the
 # SUPERPOWERS_USERGATE_KEYWORDS extension carry the false-positive fix instead.
@@ -332,7 +359,7 @@ if not out["agent_last_assessment"]:
 #     ["v3", "migrated", "new-flow"]          # axis 2: post-state
 #   ]
 #
-# Use cases: A/B refactor, v2→v3 migration, perf before/after, security
+# Use cases: A/B refactor, v2->v3 migration, perf before/after, security
 # pre/post-fix, multi-arm experiments (3+ axes), etc. Fully generic.
 #
 # Shortcut: `requireABCompare: true` expands to a canonical before/after pair.
@@ -502,7 +529,7 @@ if [[ "$IS_GATE" != "true" ]]; then
         echo "     line summarising what you observed (e.g. 'tests pass 12/12',"
         echo "     'file created', 'endpoint returned 200') — THEN reclose."
         echo "  3. Is this task genuinely complete or did you move on out of"
-        echo "     inertia? Consider status=cancelled with a reason, not"
+        echo "     inertia? Consider status=deleted with a reason, not"
         echo "     completed, if the work wasn't actually done."
         echo
         echo "What NOT to do: do NOT reclose with status=completed and silence"

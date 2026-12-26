@@ -1,27 +1,39 @@
 #!/bin/sh
-# SessionStart hook (opt-in, NOT in hooks.json): notify when a plugin update
-# added settings keys to a config file the user already maintains.
-#
-# Registered globally in ~/.claude/settings.json ONLY when the user chose
-# automatic marketplace updates during /onboard - auto-updaters get new plugin
+# Run by hooks/session-start, never registered anywhere: only when the user
+# has auto-update on for this marketplace (auto-updaters get new plugin
 # versions silently, and this is the one channel that tells them a new setting
-# exists. Manual installs never register it and never run it.
+# exists), or still carries the settings entry an earlier /onboard wrote for
+# this script. Prints plain text, one line per finding; session-start puts it
+# into its own context.
 #
 # Mechanics: hooks/onboard-features.json (shipped, next to this script) lists
 # the known keys per config file. For each config file that EXISTS (project
-# docs/superpowers/ first, else ~/.claude/superpowers/), any manifest key not
-# present in the file is drift -> one compact additionalContext line naming it.
+# docs/superpowers/ first, see project-lookup, else ~/.claude/superpowers/),
+# any manifest key not present in the file is drift -> one compact line
+# naming it.
 # A file the user never created is skipped: they opted out of that whole
-# feature area, silence is correct. No drift -> empty output. Fail-open on
-# every read error.
+# feature area, silence is correct. Separately, the old settings entry gets one
+# line of its own. Nothing to report -> empty output. Fail-open on every read
+# error.
 
-SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+case "$0" in
+  */*|*\\*) SCRIPT_DIR="${0%[/\\]*}" ;;
+  *) SCRIPT_DIR="." ;;
+esac
 MANIFEST="${SCRIPT_DIR}/onboard-features.json"
-[ -f "$MANIFEST" ] || exit 0
+
+find_project_path() { project_path=""; return 1; }
+if [ -r "${SCRIPT_DIR}/project-lookup" ]; then
+    # shellcheck source=/dev/null
+    . "${SCRIPT_DIR}/project-lookup"
+    list_project_dirs "$PWD" "${CLAUDE_PROJECT_DIR:-}"
+fi
 
 drift=""
 for fname in "workflow.json" "model-routing.json"; do
-    cfg="${PWD}/docs/superpowers/${fname}"
+    [ -f "$MANIFEST" ] || break
+    cfg=""
+    if find_project_path "docs/superpowers/${fname}"; then cfg="$project_path"; fi
     [ -f "$cfg" ] || cfg="${HOME}/.claude/superpowers/${fname}"
     [ -f "$cfg" ] || continue
     # Keys for this file from the manifest line: "workflow.json": ["a", "b"]
@@ -35,8 +47,15 @@ for fname in "workflow.json" "model-routing.json"; do
     done
 done
 
-[ -z "$drift" ] && exit 0
-
 # Compact, once per session, violation-gated.
-printf '{"hookSpecificOutput": {"hookEventName": "SessionStart", "additionalContext": "<onboarding-update-available>A plugin update added setting(s) this install has never been asked about: %s. Mention it to your human partner once, briefly: running /superpowers-extended-cc:onboard configures only the new option(s); existing answers stay.</onboarding-update-available>"}}\n' "$drift"
+if [ -n "$drift" ]; then
+    printf '<onboarding-update-available>A plugin update added setting(s) this install has never been asked about: %s. Mention it to your human partner once, briefly: running /superpowers-extended-cc:onboard configures only the new option(s); existing answers stay.</onboarding-update-available>\n' "$drift"
+fi
+
+# The entry an earlier /onboard wrote into the user-level settings file. Its
+# command names CLAUDE_PLUGIN_ROOT, which Claude Code refuses there.
+user_settings="${CLAUDE_CONFIG_DIR:-${HOME}/.claude}/settings.json"
+if [ -f "$user_settings" ] && grep -qF 'CLAUDE_PLUGIN_ROOT}/hooks/check-onboard-drift' "$user_settings" 2>/dev/null; then
+    printf '%s\n' '<onboarding-cleanup-available>The user-level Claude settings file still holds a SessionStart hook entry for check-onboard-drift that an earlier /onboard wrote. Claude Code refuses that entry and logs an error at every session start. The plugin now runs this check itself, so the entry can go. Mention it to your human partner once, briefly: running /superpowers-extended-cc:onboard removes it.</onboarding-cleanup-available>'
+fi
 exit 0

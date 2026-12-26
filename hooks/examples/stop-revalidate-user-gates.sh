@@ -73,11 +73,38 @@ last_text = ""
 assistant_texts = []  # (line_idx, text)
 
 try:
-    with open(path) as f:
+    # errors="replace": one bad byte must harm only its own line, never
+    # poison the whole read (a text-mode UnicodeDecodeError would fail-open
+    # the hook for the rest of the session).
+    with open(path, encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
 except Exception:
     print(json.dumps({"blocked_gates": [], "last_text": "", "proofs": []}))
     sys.exit(0)
+
+# Native ids come from the "Task #N created successfully" result: a TaskCreate
+# that a hook blocked has none and created no task. With no such result at all
+# (synthetic fixtures), ids are 1..N in creation order.
+create_uses, real_id = set(), {}
+for line in lines:
+    if "TaskCreate" not in line and "created successfully" not in line:
+        continue
+    try:
+        for c in json.loads(line)["message"]["content"]:
+            if not isinstance(c, dict):
+                continue
+            if c.get("type") == "tool_use" and c.get("name") == "TaskCreate":
+                create_uses.add(c.get("id"))
+            elif (c.get("type") == "tool_result" and not c.get("is_error")
+                  and c.get("tool_use_id") in create_uses):
+                body = c.get("content")
+                if isinstance(body, list):
+                    body = " ".join(b.get("text", "") for b in body if isinstance(b, dict))
+                m = re.search(r"Task #(\d+) created successfully", str(body))
+                if m:
+                    real_id[c.get("tool_use_id")] = m.group(1)
+    except Exception:
+        continue
 
 next_id = 1
 for idx, line in enumerate(lines):
@@ -100,7 +127,10 @@ for idx, line in enumerate(lines):
             name = c.get("name", "")
             inp = c.get("input") or {}
             if name == "TaskCreate":
-                tasks[str(next_id)] = {
+                tid = real_id.get(c.get("id")) if real_id else str(next_id)
+                if tid is None:
+                    continue
+                tasks[tid] = {
                     "subject": inp.get("subject", ""),
                     "description": inp.get("description", "") or "",
                     "status": "pending",
@@ -143,7 +173,7 @@ for tid, t in tasks.items():
     if "USER-ORDERED GATE" in desc.upper():
         t["userGate"] = True
 
-# Completion keywords in the last assistant text — broad enough to catch
+# Completion keywords in the last assistant text - broad enough to catch
 # the language models actually use when declaring a plan finished.
 keywords = [
     "plan complete",
@@ -158,7 +188,7 @@ keywords = [
     "both gates pass",
     "gate passed",
     "gate passes",
-    "verification gate — passes",
+    "verification gate \u2014 passes",
     "verification gate passed",
     "plan 0",  # catches "Plan 0-7 done" style
     "tasks 0",  # catches "Tasks 0-7 + Gate 1 done"

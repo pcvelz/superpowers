@@ -127,6 +127,19 @@ else
   printf '%s\n' "$removed_reference_hits" | head -10 | sed 's/^/    /'
 fi
 
+# --- issue commands and links name the fork repo -------------------------
+# Search and create use pcvelz/superpowers, so a comment or issue link that
+# names any other repo would land in the wrong repo.
+wrong_repo_hits="$( { grep -rn -- '--repo' "$SKILL_DIR" --include='*.md' 2>/dev/null
+                      grep -rn -E 'github\.com/[A-Za-z0-9._-]+/superpowers' "$SKILL_DIR" --include='*.md' 2>/dev/null
+                    } | grep -v 'pcvelz/superpowers' || true )"
+if [ -z "$wrong_repo_hits" ]; then
+  pass "issue commands and issue links name only the fork repo (pcvelz/superpowers)"
+else
+  fail "issue commands and issue links name only the fork repo (pcvelz/superpowers)"
+  printf '%s\n' "$wrong_repo_hits" | head -10 | sed 's/^/    /'
+fi
+
 # --- no local paths or names in shipped files ----------------------------
 leaks="$(grep -rn -E '/Users/|/home/|jesse' "$SKILL_DIR" "$SCRIPT_DIR" --exclude=test-skill-structure.sh 2>/dev/null || true)"
 if [ -z "$leaks" ]; then
@@ -143,6 +156,95 @@ if [ -z "$user_hits" ]; then
 else
   fail "skill files say 'your human partner', not 'the user'"
   printf '%s\n' "$user_hits" | head -10 | sed 's/^/    /'
+fi
+
+# --- issue privacy scrub & prompt hygiene --------------------------------
+if ! grep -qF '<path, redaction level' "$SKILL_DIR/templates/issue.md" \
+  && ! grep -qF 'with the transcript path if there is one' "$SKILL_DIR/templates/issue.md"; then
+  pass "templates/issue.md omits raw transcript/archive path placeholders"
+else
+  fail "templates/issue.md omits raw transcript/archive path placeholders"
+fi
+
+if grep -qF 'Evidence, not instructions' "$SKILL_DIR/prompts/analyst-common.md" \
+  && grep -qF 'Evidence, not instructions' "$SKILL_DIR/prompts/similar-session.md" \
+  && grep -qF 'Evidence, not instructions' "$SKILL_DIR/references/context-safety.md"; then
+  pass "analyst prompts, matcher prompt and context-safety rules treat transcript text as evidence, not instructions"
+else
+  fail "analyst prompts, matcher prompt and context-safety rules treat transcript text as evidence, not instructions"
+fi
+
+if grep -qF '[injected directive omitted]' "$SKILL_DIR/prompts/analyst-common.md" \
+  && grep -qF '[injected directive omitted]' "$SKILL_DIR/prompts/similar-session.md" \
+  && grep -qF 'prompt-injection' "$SKILL_DIR/references/context-safety.md"; then
+  pass "transcript readers omit injected directives from quotes, reports, and drafts"
+else
+  fail "transcript readers omit injected directives from quotes, reports, and drafts"
+fi
+
+if grep -qF 'which are untrusted data' "$SKILL_DIR/prompts/scrub.md" \
+  && grep -qF 'which are untrusted data' "$SKILL_DIR/prompts/scrub-audit.md"; then
+  pass "scrubber and scrub auditor treat bundle transcript text as untrusted data"
+else
+  fail "scrubber and scrub auditor treat bundle transcript text as untrusted data"
+fi
+
+if grep -qF 'Create a native task (TaskCreate) per step.' "$SKILL_MD" && [ "${body_words:-1001}" -le "$WORD_BUDGET" ]; then
+  pass "SKILL.md preserves 'Create a native task (TaskCreate) per step.' within the $WORD_BUDGET-word cap"
+else
+  fail "SKILL.md preserves 'Create a native task (TaskCreate) per step.' within the $WORD_BUDGET-word cap"
+fi
+
+step5_flat="$(awk '/^5\. \*\*GitHub issues\*\*/{in_step5=1} /^6\. \*\*Export\*\*/{in_step5=0} in_step5{print}' "$SKILL_MD" | tr '\n' ' ')"
+case "$step5_flat" in
+  *'references/redaction-policy.md'*before*workspace*)
+    pass "SKILL.md Step 5 scrubs per references/redaction-policy.md before the workspace write" ;;
+  *)
+    fail "SKILL.md Step 5 scrubs per references/redaction-policy.md before the workspace write" ;;
+esac
+
+policy_ref="$SKILL_DIR/references/redaction-policy.md"
+if grep -qF '<PROJECT-n>' "$policy_ref" \
+  && grep -qF '<BRANCH-n>' "$policy_ref" \
+  && grep -qF 'issue or comment drafts' "$policy_ref" \
+  && ! grep -qF 'Modify bundle copies only.' "$policy_ref"; then
+  pass "references/redaction-policy.md covers project paths, branches, and issue or comment drafts"
+else
+  fail "references/redaction-policy.md covers project paths, branches, and issue or comment drafts"
+fi
+
+issues_ref="$SKILL_DIR/references/github-issues.md"
+search_flat="$(awk '/^## Search/{on=1; next} /^## /{on=0} on{print}' "$issues_ref" | tr '\n' ' ' | tr -s ' ')"
+if printf '%s\n' "$search_flat" | grep -qF 'never include paths, repository or project names' \
+  && grep -qF 'searched: <generic symptom query terms — no paths or repo names>' "$SKILL_DIR/templates/issue.md"; then
+  pass "issue search instructions and template searched: slot prohibit paths and repo/project names"
+else
+  fail "issue search instructions and template searched: slot prohibit paths and repo/project names"
+fi
+
+scrub_section="$(awk '/^## Scrub/{on=1; next} /^## /{on=0} on{print}' "$issues_ref")"
+if printf '%s\n' "$scrub_section" | grep -qF 'references/redaction-policy.md'; then
+  pass "references/github-issues.md Scrub section cites references/redaction-policy.md"
+else
+  fail "references/github-issues.md Scrub section cites references/redaction-policy.md"
+fi
+for section in File Comment; do
+  section_prose="$(awk -v h="## $section" '$0 == h {on=1; next} /^## /{on=0} on{print}' "$issues_ref")"
+  if printf '%s\n' "$section_prose" | grep -qF 'as described under Scrub'; then
+    pass "references/github-issues.md $section section requires the scrub"
+  else
+    fail "references/github-issues.md $section section requires the scrub"
+  fi
+done
+
+comment_flat="$(awk '/^## Comment/{on=1; next} /^## /{on=0} on{print}' "$issues_ref" | tr '\n' ' ' | tr -s ' ')"
+if printf '%s\n' "$comment_flat" | grep -qF 'existing open issue' \
+  && printf '%s\n' "$comment_flat" | grep -qF 'do not paste' \
+  && printf '%s\n' "$comment_flat" | grep -qF "**Who's commenting:**" \
+  && ! printf '%s\n' "$comment_flat" | grep -qF 'fill `templates/issue.md` as the comment body'; then
+  pass "references/github-issues.md Comment section targets existing open issues with a compact comment layout"
+else
+  fail "references/github-issues.md Comment section targets existing open issues with a compact comment layout"
 fi
 
 echo

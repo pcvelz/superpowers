@@ -128,8 +128,10 @@ apps="$apps_la/Microsoft/WindowsApps"
 mkdir -p "$apps"
 apps_marker="$TEST_ROOT/windowsapps-ran"
 printf '@echo off\r\necho stub> "%s"\r\n' "$(cygpath -w "$apps_marker")" > "$apps/bash.cmd"
+# -l: LOCALAPPDATA holds the long name on a real machine, and cmd reports the
+# long name too, while TEMP can hold a short one (C:\Users\RUNNER~1 on CI).
 run_hook "$sandbox" "$TEST_ROOT" probe-ok \
-    LOCALAPPDATA="$(cygpath -w "$apps_la")" PATH="$apps:$SYS32_PATH:$GIT_USR_BIN"
+    LOCALAPPDATA="$(cygpath -wl "$apps_la")" PATH="$apps:$SYS32_PATH:$GIT_USR_BIN"
 if [[ ! -e "$apps_marker" && "$OUT" == *probe-ran* ]]; then
     pass "bash under WindowsApps (Store WSL stub) is skipped"
 else

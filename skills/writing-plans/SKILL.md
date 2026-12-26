@@ -69,7 +69,7 @@ Key principle: TDD cycles happen WITHIN tasks, not as separate tasks. A task is 
 ```markdown
 # [Feature Name] Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers-extended-cc:subagent-driven-development (recommended) or superpowers-extended-cc:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers-extended-cc:subagent-driven-development or superpowers-extended-cc:executing-plans, whichever was chosen at the handoff, to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** [One sentence describing what this builds]
 
@@ -84,7 +84,7 @@ argues from the spec, so the spec travels with it; executors read both]
 
 [Binding requirements every task must respect — exact values, formats, cross-component relationships ("same layout as X", "matches Y"). Execution controllers hand these to every reviewer. "none" if none.]
 
-**User decisions (already made):** [One line per decision the user made during brainstorming/planning, quotable. "none" if none.]
+**User decisions (already made):** [One line per decision the user made during brainstorming/planning, quotable. Every yes from the design's "Needs your yes" goes here word for word, with what and where. "none" if none.]
 
 ## Review Focus
 
@@ -117,8 +117,14 @@ If the plan schedules questions for the user (a DECIDE list, an AskUserQuestion 
 
 **Files:**
 - Create: `exact/path/to/file.py`
-- Modify: `exact/path/to/existing.py:123-145`
+- Modify: `exact/path/to/existing.py`
 - Test: `tests/exact/path/to/test.py`
+
+**Interfaces:** [only when this task consumes something an earlier task produces, or produces something a later task consumes]
+- Consumes: [what this task uses from earlier tasks — exact signatures]
+- Produces: [what later tasks rely on — exact function names, parameter
+  and return types. A task's implementer sees only their own task; this
+  block is how they learn the names and types neighboring tasks use.]
 
 **Acceptance Criteria:**
 - [ ] [Concrete, testable criterion]
@@ -156,7 +162,7 @@ Expected: PASS
 
 ```bash
 git add tests/path/test.py src/path/file.py
-git commit -m "feat: add specific feature"
+git commit -m "add specific feature"
 ```
 ````
 
@@ -196,6 +202,15 @@ After writing the complete plan, look at the spec with fresh eyes and check the 
 **4. Review Focus:** For each input class or failure mode the spec implies, is there a task whose tests exercise it? The five uncovered ones most likely to bite a person go in the Review Focus section, and each line there gets its test added to the owning task. An empty section means you checked and found none, not that you skipped the check.
 
 **5. Proportion:** Compare the plan's length to the spec's. A plan several times longer than the spec it implements is a transcript of the program, not a plan. If code blocks are most of the document, replace bodies with signatures, test names and assertions, and check that each step is still unambiguous.
+
+**6. Yeses:** At which step would the builder stop and ask your human
+partner first: a deploy, an ssh login, a push, a publish, a key,
+money, a message to someone, a change to something live? Each of
+those has a recorded yes in "User decisions (already made)", repeated
+in the task that does it. If one is missing, ask for it now, before
+the execution menu, in one plain message (not `AskUserQuestion`, that
+is for the menu), and record the answer in both places. A no, or no
+answer: the task says to stop and ask at that step.
 
 If you find issues, fix them inline. No need to re-review — just fix and move on. If you find a spec requirement with no task, add the task.
 
@@ -255,7 +270,7 @@ Invoke the Skill tool: `superpowers-extended-cc:subagent-driven-development`
 First call `ListAgents` once: its opening line (`This session is <name> [ref]`) states the name other sessions use to reach this one. Then output exactly this, placeholders filled in. The `>` quote is part of the output. Print nothing else.
 
 ```markdown
-Paste this into a NEW session opened in the worktree:
+Paste this into a NEW session opened in this project:
 
 > /superpowers-extended-cc:subagent-driven-development <plan path> - the plan author session "<this session's name from ListAgents, without its [ref]>" is still running; on any ambiguity or design question, find it with ListAgents and ask it via SendMessage before guessing.
 ```
@@ -328,7 +343,7 @@ Without the axes, "looks good, keep going" closes are legal; with axes, the coor
 
 **Tag liberally when a real gate signal is present.** The three shades of gate (strict user gate / strict agent gate / gray in-between) all get the same tag — if the trigger rule above matches, err on the side of tagging. But do not read a gate into normal verbs: "validate", "check", "verify" on their own describe routine work, not user-thrown gates. Over-tagging on real signals is harmless (extra metadata). Over-tagging on bare verbs produces the banner flood that makes every task look high-ceremony and drowns the real gates.
 
-**Do NOT ask the user questions during write-plan.** The opinionated default is "tag it and move on". Users who wanted questions said "brainstorm". If the user's brief is vague about a gate's HOW, the flag `requiresUserSpecification: true` routes the question to execute time where `/specify-gate` handles it in 3-5 short multiple-choice prompts.
+**Do NOT ask the user questions during write-plan.** The opinionated default is "tag it and move on". Users who wanted questions said "brainstorm". If the user's brief is vague about a gate's HOW, the flag `requiresUserSpecification: true` routes the question to execute time where `/specify-gate` handles it in 3-5 short multiple-choice prompts. The one exception is a missing yes (Self-Review, item 6).
 
 See `skills/shared/task-format-reference.md` → "User-Thrown Gates" for the full metadata schema with all six gate-related keys (`userGate`, `tags`, `requiresUserSpecification`, `gateScope`, `failurePolicy`, `subagentBrief`), and `docs/user-gate-flow.md` for the end-to-end flow.
 

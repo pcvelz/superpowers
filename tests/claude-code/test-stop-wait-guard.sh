@@ -146,5 +146,48 @@ printf '{"session_id":"%s","transcript_path":"%s","stop_hook_active":false}' "$S
 assert "exit code under /bin/bash" "2" "$rc"
 echo ""
 
+echo "Test 14: task folder layouts (session-<sid8> and full session id)"
+layout() { # $1=base dir, rest = <folder>:<filled|empty>
+    local base="$1" spec; shift
+    mkdir -p "$base"
+    for spec in "$@"; do
+        mkdir -p "$base/${spec%:*}"
+        [ "${spec#*:}" = "filled" ] && cp "$WORK/tasks/session-e0a6df14/14.json" "$base/${spec%:*}/"
+    done
+}
+layout "$WORK/full"        "$SID:filled"
+layout "$WORK/empty-sid8"  "session-e0a6df14:empty" "$SID:filled"
+layout "$WORK/empty-full"  "session-e0a6df14:filled" "$SID:empty"
+layout "$WORK/neither"
+for d in full empty-sid8 empty-full; do
+    assert "$d -> BLOCK" "2" "$(run_hook "$WORK/armed-wait.jsonl" false SUPERPOWERS_TASKS_DIR="$WORK/$d")"
+    assert_stderr_contains "$d names the task" "Task 13: Gates"
+done
+: > "$SUPERPOWERS_WAIT_GUARD_TRACE"
+assert "neither folder -> allow" "0" "$(run_hook "$WORK/armed-wait.jsonl" false SUPERPOWERS_TASKS_DIR="$WORK/neither")"
+if grep -qF "allow|no-in-progress-task" "$SUPERPOWERS_WAIT_GUARD_TRACE"; then
+    echo "  [PASS] neither folder traces no-in-progress-task"
+else
+    echo "  [FAIL] neither folder trace: $(cat "$SUPERPOWERS_WAIT_GUARD_TRACE")"
+    FAILED=$((FAILED + 1))
+fi
+layout "$WORK/non-object" "session-e0a6df14:empty" "$SID:filled"
+echo '[]' > "$WORK/non-object/session-e0a6df14/1.json"
+assert "non-object task JSON is skipped -> BLOCK" "2" "$(run_hook "$WORK/armed-wait.jsonl" false SUPERPOWERS_TASKS_DIR="$WORK/non-object")"
+# Git Bash on Windows does not translate a /tmp path with brackets for python.
+# Claude Code itself passes C:\ paths there, which need no translation.
+glob_base="$WORK/glob[1]"
+layout "$glob_base" "$SID:filled"
+if command -v cygpath >/dev/null 2>&1; then glob_base="$(cygpath -m "$glob_base")"; fi
+assert "glob characters in base path -> BLOCK" "2" "$(run_hook "$WORK/armed-wait.jsonl" false SUPERPOWERS_TASKS_DIR="$glob_base")"
+layout "$WORK/config/tasks"       "$SID:filled"
+layout "$WORK/home/.claude/tasks" "$SID:filled"
+assert "CLAUDE_CONFIG_DIR -> BLOCK" "2" "$(run_hook "$WORK/armed-wait.jsonl" false -u SUPERPOWERS_TASKS_DIR CLAUDE_CONFIG_DIR="$WORK/config" HOME="$WORK/neither")"
+# The override points at an empty store, CLAUDE_CONFIG_DIR at a filled one, then reversed.
+assert "SUPERPOWERS_TASKS_DIR wins over CLAUDE_CONFIG_DIR (empty override) -> allow" "0" "$(run_hook "$WORK/armed-wait.jsonl" false SUPERPOWERS_TASKS_DIR="$WORK/neither" CLAUDE_CONFIG_DIR="$WORK/config")"
+assert "SUPERPOWERS_TASKS_DIR wins over CLAUDE_CONFIG_DIR (filled override) -> BLOCK" "2" "$(run_hook "$WORK/armed-wait.jsonl" false SUPERPOWERS_TASKS_DIR="$WORK/full" CLAUDE_CONFIG_DIR="$WORK/neither")"
+assert "HOME fallback -> BLOCK" "2" "$(run_hook "$WORK/armed-wait.jsonl" false -u CLAUDE_CONFIG_DIR -u SUPERPOWERS_TASKS_DIR HOME="$WORK/home")"
+echo ""
+
 echo "=== Summary: $FAILED failure(s) ==="
 exit "$FAILED"
