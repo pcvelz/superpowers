@@ -256,6 +256,17 @@ three ways you considered building it, what each trades off, which one
 they picked, and why. They pick in the conversation, before you write
 the doc.
 
+**Ask for the yeses now.** Before you ask them to approve the
+design, at any size, walk through the build in your head: at which
+step would you stop and ask them first? Deploying, logging in
+somewhere (ssh), pushing or publishing, using a key or certificate,
+spending money, sending something to someone, changing or deleting
+something live. List each one under **Needs your yes**, in the
+message that asks for approval and in the design doc, with exactly
+what and where: "deploy to the home server over ssh and restart the
+web container". Say in that message that approving the design is
+their yes to the list. Nothing to list: leave it out.
+
 If it grows mid-task, stop, say so, and step up a size.
 
 If this is really several independent projects, say so, agree on an
@@ -270,6 +281,7 @@ from without going back to your human partner. Cover:
 - goals, non-goals, anti-goals
 - constraints
 - approaches (above)
+- what needs their yes (above)
 - the parts of the how they decided, as they decided them
 - what's left to the builder
 

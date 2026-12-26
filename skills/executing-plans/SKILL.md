@@ -54,6 +54,13 @@ that norms say you ask about first (a merge, a push to a shared branch, a
 publish); and a plan so broken that every path forward is a guess. For
 those, stop and ask.
 
+A step the plan already has their yes for does not stop you. When "User
+decisions (already made)" or the task itself records a yes for exactly this
+action on exactly this target, do it and ledger it: `Yes used: <action and
+target>`. A step that only describes the action is not a yes. A yes never
+stretches to another target or a wider action, and never to deleting or
+overwriting something that can't be restored, unless the yes names that loss.
+
 ## When to Use
 
 - You have a plan from superpowers-extended-cc:writing-plans and your human
