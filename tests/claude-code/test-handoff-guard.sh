@@ -939,5 +939,97 @@ rc=$(run_hook "$(make_unrelated_input "$WORK/t42l.jsonl")")
 assert "exit code" "2" "$rc"
 echo ""
 
+# ---------------------------------------------------------------------------
+# Menu check with tasks that exist before writing-plans (T43a-T43l)
+# The brainstorming skill creates the plan tasks BEFORE writing-plans;
+# writing-plans refines them with TaskUpdate. A TaskUpdate carrying a
+# non-empty description must count like a TaskCreate for arming;
+# status/dependency/owner/subject-only updates must not. A refinement
+# after work has started must not switch the check on again.
+# ---------------------------------------------------------------------------
+
+J_TU_DESC='{"type":"assistant","message":{"content":[{"type":"tool_use","name":"TaskUpdate","input":{"taskId":"1","description":"**Goal:** refined goal\n```json:metadata\n{\"modelTier\":\"mechanical\"}\n```"}}]}}'
+J_TU_PENDING='{"type":"assistant","message":{"content":[{"type":"tool_use","name":"TaskUpdate","input":{"taskId":"1","status":"pending"}}]}}'
+J_TU_OWNER='{"type":"assistant","message":{"content":[{"type":"tool_use","name":"TaskUpdate","input":{"taskId":"1","owner":"worker"}}]}}'
+J_TU_SUBJECT='{"type":"assistant","message":{"content":[{"type":"tool_use","name":"TaskUpdate","input":{"taskId":"1","subject":"Task 1 (refined)"}}]}}'
+J_TU_EMPTY_DESC='{"type":"assistant","message":{"content":[{"type":"tool_use","name":"TaskUpdate","input":{"taskId":"1","description":""}}]}}'
+J_TU_NULL_DESC='{"type":"assistant","message":{"content":[{"type":"tool_use","name":"TaskUpdate","input":{"taskId":"1","description":null}}]}}'
+J_TU_DESC_INPROG='{"type":"assistant","message":{"content":[{"type":"tool_use","name":"TaskUpdate","input":{"taskId":"1","description":"refined goal","status":"in_progress"}}]}}'
+
+echo "Test T43a: tasks before writing-plans, description TaskUpdate after, wrong menu → block"
+j_transcript "$WORK/t43a.jsonl" "$J_TC" "$J_WP" "$J_TU_DESC"
+rc=$(run_hook "$(make_wrong_options_input "$WORK/t43a.jsonl")")
+assert "exit code" "2" "$rc"
+echo ""
+
+echo "Test T43b: tasks before writing-plans, description TaskUpdate after, right menu → allow"
+j_transcript "$WORK/t43b.jsonl" "$J_TC" "$J_WP" "$J_TU_DESC"
+rc=$(run_hook "$(make_compliant_input "$WORK/t43b.jsonl")")
+assert "exit code" "0" "$rc"
+echo ""
+
+echo "Test T43c: tasks before writing-plans, only status/dependency/owner/subject updates after → allow (not armed)"
+j_transcript "$WORK/t43c.jsonl" "$J_TC" "$J_WP" "$J_TU_PENDING" "$J_TU_DEP" "$J_TU_OWNER" "$J_TU_SUBJECT"
+rc=$(run_hook "$(make_wrong_options_input "$WORK/t43c.jsonl")")
+assert "exit code" "0" "$rc"
+echo ""
+
+echo "Test T43d: description TaskUpdate, compliant handoff answered, later unrelated question → allow"
+j_transcript "$WORK/t43d.jsonl" "$J_TC" "$J_WP" "$J_TU_DESC" "$J_HQ"
+rc=$(run_hook "$(make_unrelated_input "$WORK/t43d.jsonl")")
+assert "exit code" "0" "$rc"
+echo ""
+
+echo "Test T43e: description TaskUpdate, then TaskUpdate to in_progress → allow"
+j_transcript "$WORK/t43e.jsonl" "$J_TC" "$J_WP" "$J_TU_DESC" "$J_TU"
+rc=$(run_hook "$(make_unrelated_input "$WORK/t43e.jsonl")")
+assert "exit code" "0" "$rc"
+echo ""
+
+echo "Test T43f: one TaskUpdate with both description and in_progress, unrelated question → allow"
+j_transcript "$WORK/t43f.jsonl" "$J_TC" "$J_WP" "$J_TU_DESC_INPROG"
+rc=$(run_hook "$(make_unrelated_input "$WORK/t43f.jsonl")")
+assert "exit code" "0" "$rc"
+echo ""
+
+echo "Test T43g: TaskUpdate with empty or null description does not arm → allow"
+j_transcript "$WORK/t43g1.jsonl" "$J_TC" "$J_WP" "$J_TU_EMPTY_DESC"
+rc=$(run_hook "$(make_wrong_options_input "$WORK/t43g1.jsonl")")
+assert "empty description → allow" "0" "$rc"
+j_transcript "$WORK/t43g2.jsonl" "$J_TC" "$J_WP" "$J_TU_NULL_DESC"
+rc=$(run_hook "$(make_wrong_options_input "$WORK/t43g2.jsonl")")
+assert "null description → allow" "0" "$rc"
+echo ""
+
+echo "Test T43h: description TaskUpdate BEFORE writing-plans, nothing after → allow"
+j_transcript "$WORK/t43h.jsonl" "$J_TU_DESC" "$J_WP"
+rc=$(run_hook "$(make_wrong_options_input "$WORK/t43h.jsonl")")
+assert "exit code" "0" "$rc"
+echo ""
+
+echo "Test T43i: refinement after work started (Agent) must NOT re-arm → allow"
+j_transcript "$WORK/t43i.jsonl" "$J_TC" "$J_WP" "$J_TU_DESC" "$J_AG" "$J_TU_DESC"
+rc=$(run_hook "$(make_unrelated_input "$WORK/t43i.jsonl")")
+assert "exit code" "0" "$rc"
+echo ""
+
+echo "Test T43j: exploration Agent BEFORE the first refinement must NOT suppress → block"
+j_transcript "$WORK/t43j.jsonl" "$J_TC" "$J_WP" "$J_AG" "$J_TU_DESC"
+rc=$(run_hook "$(make_wrong_options_input "$WORK/t43j.jsonl")")
+assert "exit code" "2" "$rc"
+echo ""
+
+echo "Test T43k: refinement after a denial must NOT re-arm → allow"
+j_transcript "$WORK/t43k.jsonl" "$J_TC" "$J_WP" "$J_TU_DESC" "$J_ASK" "$J_DENIED_STR" "$J_TU_DESC"
+rc=$(run_hook "$(make_unrelated_input "$WORK/t43k.jsonl")")
+assert "exit code" "0" "$rc"
+echo ""
+
+echo "Test T43l: second plan cycle after a suppressed refinement arms again → block"
+j_transcript "$WORK/t43l.jsonl" "$J_TC" "$J_WP" "$J_TU_DESC" "$J_AG" "$J_TU_DESC" "$J_WP" "$J_TU_DESC"
+rc=$(run_hook "$(make_wrong_options_input "$WORK/t43l.jsonl")")
+assert "exit code" "2" "$rc"
+echo ""
+
 echo "=== Summary: $FAILED failure(s) ==="
 exit "$FAILED"

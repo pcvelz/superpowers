@@ -18,11 +18,13 @@
 #   1. SUPERPOWERS_ROUTING_GUARD=0 → allow.
 #   2. tool_name != "AskUserQuestion" → allow.
 #   3. Routing file absent (project, then user level, same as sibling gates) → allow (dormant).
-#   4. Scan transcript: compute arm_pos (last writing-plans signal + TaskCreate after it).
+#   4. Scan transcript: compute arm_pos (last writing-plans signal + a plan-task
+#      write after it: a TaskCreate, or a TaskUpdate carrying a non-empty
+#      description — writing-plans refines brainstorming-created tasks that way).
 #      Not armed → allow. Once work on the plan has started, the handoff is over:
 #      an Agent dispatch or a task set to in_progress after the plan's last
-#      TaskCreate disarms the guard. So does one earlier denial by this guard,
-#      which makes the block happen at most once per plan.
+#      plan-task write disarms the guard. So does one earlier denial by this
+#      guard, which makes the block happen at most once per plan.
 #   5. Armed + this call carries compliant two-option structure → allow.
 #   6. Armed + question contains "CLARIFICATION" token → allow (legitimate mid-plan question).
 #   7. Otherwise → block (exit 2) with teach message and verbatim required YAML.
@@ -101,16 +103,25 @@ fi
 # disarm_pos: last position of an execution signal (subagent-driven-development /
 #             executing-plans / execute-plan Skill tool_use, matching user messages,
 #             OR a prior compliant handoff AskUserQuestion with both required option labels)
-# last_taskcreate_pos: position of the most recent TaskCreate tool_use. Armed
-#             requires it AFTER arm_pos — a stale TaskCreate from an earlier,
+# last_taskwrite_pos: position of the most recent plan-task write: a TaskCreate
+#             tool_use, or a TaskUpdate carrying a non-empty description (since
+#             the brainstorming skill started creating the tasks upfront,
+#             writing-plans refines them with TaskUpdate instead of recreating
+#             them — a description-carrying update IS the plan taking shape).
+#             Status/dependency/owner/subject-only updates do not count. Armed
+#             requires it AFTER arm_pos — a stale write from an earlier,
 #             already-handed-off plan cycle must not arm the guard again when
 #             writing-plans is re-invoked for a second plan in the same session.
 # handled_pos: last position that shows the handoff is over, even when no
 #             execution skill was invoked (the skill may already be loaded from
 #             an earlier plan): an Agent tool_use, a TaskUpdate to in_progress,
 #             or an error tool_result carrying this guard's denial text. It only
-#             counts AFTER the last TaskCreate: exploration agents run before
-#             the plan's tasks exist, and a new TaskCreate starts a new plan.
+#             counts AFTER the last plan-task write: exploration agents run
+#             before the plan's tasks exist, and a new plan-task write starts a
+#             new plan. Corollary: a description-carrying TaskUpdate after a
+#             handled signal does not move last_taskwrite_pos — once work has
+#             started, a mid-build refinement to a task description must not
+#             re-arm the handoff.
 #             The denial rule means a misplaced handoff menu is still corrected
 #             once, while an unrelated question is held up once at most.
 #
@@ -129,7 +140,7 @@ path = sys.argv[1]
 
 # Pre-filter: every signal this scan reacts to lives on a line containing one
 # of these literals. Tool_use signals always carry the tool name
-# ("Skill"/"TaskCreate"/"AskUserQuestion"); every user-message signal string
+# ("Skill"/"TaskCreate"/"TaskUpdate"/"AskUserQuestion"); every user-message signal string
 # starts with "superpowers-extended-cc:". One compiled-regex search per line
 # is the cheapest formulation that needs no per-line Python overhead.
 SIG = re.compile(b"Skill|TaskCreate|TaskUpdate|AskUserQuestion|\"Agent\"|superpowers-extended-cc:|EXECUTION HANDOFF VIOLATION")
@@ -145,7 +156,7 @@ except Exception:
 
 arm_pos = None
 disarm_pos = None
-last_taskcreate_pos = None
+last_taskwrite_pos = None
 handled_pos = None
 
 def extract_text(content_val):
@@ -189,9 +200,26 @@ with f:
 
                 # TaskCreate (compared against arm_pos at the end)
                 if name == "TaskCreate":
-                    last_taskcreate_pos = pos
+                    last_taskwrite_pos = pos
 
-                # Execution artefacts (compared against last_taskcreate_pos at the end)
+                # Since the brainstorming skill started creating the plan tasks
+                # upfront, writing-plans refines them with TaskUpdate. An update
+                # that carries a non-empty description IS plan-task creation for
+                # arming purposes - UNLESS work on the plan has already started:
+                # when a plan-task write already happened since the last
+                # writing-plans signal and a handled signal (Agent dispatch,
+                # in_progress update, or an earlier denial) came after that
+                # write, this update is a mid-build refinement and must not
+                # re-arm the guard.
+                if (name == "TaskUpdate" and inp.get("description")
+                        and not (arm_pos is not None
+                                 and last_taskwrite_pos is not None
+                                 and last_taskwrite_pos > arm_pos
+                                 and handled_pos is not None
+                                 and handled_pos > last_taskwrite_pos)):
+                    last_taskwrite_pos = pos
+
+                # Execution artefacts (compared against last_taskwrite_pos at the end)
                 if name == "Agent" or (name == "TaskUpdate" and inp.get("status") == "in_progress"):
                     handled_pos = pos
 
@@ -254,14 +282,14 @@ with f:
                 disarm_pos = pos
 
 # armed iff: arm_pos set AND (no disarm OR disarm before arm)
-#            AND the most recent TaskCreate came after the most recent arm
-#            AND nothing after that TaskCreate shows the handoff point is handled
+#            AND the most recent plan-task write came after the most recent arm
+#            AND nothing after that write shows the handoff point is handled
 armed = (
     arm_pos is not None
     and (disarm_pos is None or disarm_pos < arm_pos)
-    and last_taskcreate_pos is not None
-    and last_taskcreate_pos > arm_pos
-    and (handled_pos is None or handled_pos < last_taskcreate_pos)
+    and last_taskwrite_pos is not None
+    and last_taskwrite_pos > arm_pos
+    and (handled_pos is None or handled_pos < last_taskwrite_pos)
 )
 
 print(("true" if armed else "false") + "\n" + str(arm_pos))
